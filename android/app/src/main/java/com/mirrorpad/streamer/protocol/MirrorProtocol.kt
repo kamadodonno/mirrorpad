@@ -22,6 +22,7 @@ object MirrorProtocol {
     const val TYPE_AUDIO_FRAME: Byte = 0x04
     const val TYPE_SERVER_STATUS: Byte = 0x05
     const val TYPE_PING: Byte = 0x06
+    const val TYPE_NOTIFICATION_BANNER: Byte = 0x07
 
     // Client -> Server
     const val TYPE_TOUCH_EVENT: Byte = 0x10
@@ -29,6 +30,7 @@ object MirrorProtocol {
     const val TYPE_SET_AUDIO_STREAM: Byte = 0x12
     const val TYPE_KEY_TEXT: Byte = 0x13
     const val TYPE_PONG: Byte = 0x14
+    const val TYPE_SET_EXPAND_43: Byte = 0x15
 
     // Video Flags
     const val FLAG_KEYFRAME: Byte = 0x01

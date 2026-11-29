@@ -8,7 +8,15 @@ protocol MirrorConnectionDelegate: AnyObject {
     func mirrorConnectionDidReceiveVideoFrame(annexB: Data, isKeyFrame: Bool, timestampUs: Int64)
     func mirrorConnectionDidReceiveAudioConfig(sampleRate: Int, channels: Int, bitsPerSample: Int, enabled: Bool)
     func mirrorConnectionDidReceiveAudioFrame(pcmData: Data)
-    func mirrorConnectionDidReceiveServerStatus(audioEnabled: Bool, controlEnabled: Bool, accessibilityReady: Bool)
+    func mirrorConnectionDidReceiveServerStatus(
+        audioEnabled: Bool,
+        controlEnabled: Bool,
+        accessibilityReady: Bool,
+        expand43: Bool,
+        canExpand43: Bool,
+        notifyBanner: Bool
+    )
+    func mirrorConnectionDidReceiveNotificationBanner(appName: String, title: String, text: String)
 }
 
 final class MirrorConnection {
@@ -50,9 +58,8 @@ final class MirrorConnection {
                 self.handleDisconnect(message: error.localizedDescription)
             case .cancelled:
                 self.handleDisconnect(message: nil)
-            case .waiting(let error):
-                // Still trying or unreachable on local network
-                _ = error
+            case .waiting:
+                break
             default:
                 break
             }
@@ -68,8 +75,8 @@ final class MirrorConnection {
         connection = nil
     }
 
-    func sendTouch(action: MirrorProtocol.TouchAction, xNorm: Float, yNorm: Float) {
-        let payload = MirrorProtocol.buildTouchPayload(xNorm: xNorm, yNorm: yNorm)
+    func sendTouch(pointerId: UInt8 = 0, action: MirrorProtocol.TouchAction, xNorm: Float, yNorm: Float) {
+        let payload = MirrorProtocol.buildTouchPayload(pointerId: pointerId, xNorm: xNorm, yNorm: yNorm)
         let packet = MirrorProtocol.encodePacket(
             type: MirrorProtocol.typeTouchEvent,
             flags: action.rawValue,
@@ -92,6 +99,16 @@ final class MirrorConnection {
     func sendSetAudioEnabled(_ enabled: Bool) {
         let packet = MirrorProtocol.encodePacket(
             type: MirrorProtocol.typeSetAudioStream,
+            flags: enabled ? 1 : 0,
+            timestampUs: 0,
+            payload: Data()
+        )
+        sendRaw(packet)
+    }
+
+    func sendSetExpand43(_ enabled: Bool) {
+        let packet = MirrorProtocol.encodePacket(
+            type: MirrorProtocol.typeSetExpand43,
             flags: enabled ? 1 : 0,
             timestampUs: 0,
             payload: Data()
@@ -209,11 +226,28 @@ final class MirrorConnection {
             let audio = (flags & 0x01) != 0
             let control = (flags & 0x02) != 0
             let acc = (flags & 0x04) != 0
+            let expand43 = (flags & 0x08) != 0
+            let notifyBanner = (flags & 0x10) != 0
+            var canExpand43 = false
+            if let obj = try? JSONSerialization.jsonObject(with: payload, options: []) as? [String: Any] {
+                canExpand43 = (obj["canExpand43"] as? Bool) ?? false
+            }
             delegate?.mirrorConnectionDidReceiveServerStatus(
                 audioEnabled: audio,
                 controlEnabled: control,
-                accessibilityReady: acc
+                accessibilityReady: acc,
+                expand43: expand43,
+                canExpand43: canExpand43,
+                notifyBanner: notifyBanner
             )
+
+        case MirrorProtocol.typeNotificationBanner:
+            if let obj = try? JSONSerialization.jsonObject(with: payload, options: []) as? [String: Any] {
+                let app = (obj["app"] as? String) ?? "Notification"
+                let title = (obj["title"] as? String) ?? ""
+                let text = (obj["text"] as? String) ?? ""
+                delegate?.mirrorConnectionDidReceiveNotificationBanner(appName: app, title: title, text: text)
+            }
 
         case MirrorProtocol.typePing:
             let pong = MirrorProtocol.encodePacket(

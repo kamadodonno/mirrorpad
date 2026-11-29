@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioStreamer(
     private val mediaProjection: MediaProjection,
+    private val includeNotifications: Boolean = true,
     private val onConfig: (sampleRate: Int, channels: Int, bitsPerSample: Int) -> Unit,
     private val onAudioData: (data: ByteArray, length: Int, timestampUs: Long) -> Unit,
     private val onError: (String) -> Unit
@@ -35,11 +36,21 @@ class AudioStreamer(
         if (!running.compareAndSet(false, true)) return true
 
         return try {
-            val captureConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+            val builder = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                .build()
+
+            if (includeNotifications) {
+                builder
+                    .addMatchingUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .addMatchingUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                    .addMatchingUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .addMatchingUsage(AudioAttributes.USAGE_ALARM)
+                    .addMatchingUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            }
+
+            val captureConfig = builder.build()
 
             val audioFormat = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)

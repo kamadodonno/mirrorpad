@@ -31,10 +31,12 @@ import com.mirrorpad.streamer.capture.AudioStreamer
 import com.mirrorpad.streamer.capture.H264ScreenEncoder
 import com.mirrorpad.streamer.capture.JpegScreenCapturer
 import com.mirrorpad.streamer.control.RemoteControlAccessibilityService
+import com.mirrorpad.streamer.display.DisplayAspectHelper
 import com.mirrorpad.streamer.network.DiscoveryBroadcaster
 import com.mirrorpad.streamer.network.LocalEndpoint
 import com.mirrorpad.streamer.network.MirrorTcpServer
 import com.mirrorpad.streamer.network.NetworkInfoHelper
+import com.mirrorpad.streamer.notifications.MirrorNotificationListenerService
 import com.mirrorpad.streamer.protocol.MirrorProtocol
 import com.mirrorpad.streamer.web.SafariWebServer
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,8 +47,15 @@ import org.json.JSONObject
 data class StreamUiState(
     val isStreaming: Boolean = false,
     val audioEnabled: Boolean = true,
+    val includeNotificationAudio: Boolean = true,
+    val relayNotificationSound: Boolean = true,
+    val relayNotificationBanner: Boolean = true,
+    val notificationAccessReady: Boolean = false,
     val controlEnabled: Boolean = true,
+    val multiTouchEnabled: Boolean = true,
     val accessibilityConnected: Boolean = false,
+    val expand43Enabled: Boolean = false,
+    val canExpand43: Boolean = false,
     val nativeClientCount: Int = 0,
     val webClientCount: Int = 0,
     val endpoints: List<LocalEndpoint> = emptyList(),
@@ -62,14 +71,23 @@ class MirrorStreamService : Service() {
         const val ACTION_START = "com.mirrorpad.streamer.START"
         const val ACTION_STOP = "com.mirrorpad.streamer.STOP"
         const val ACTION_TOGGLE_AUDIO = "com.mirrorpad.streamer.TOGGLE_AUDIO"
+        const val ACTION_SET_NOTIFICATION_AUDIO = "com.mirrorpad.streamer.SET_NOTIFICATION_AUDIO"
+        const val ACTION_SET_NOTIFY_RELAY = "com.mirrorpad.streamer.SET_NOTIFY_RELAY"
         const val ACTION_SET_CONTROL = "com.mirrorpad.streamer.SET_CONTROL"
+        const val ACTION_SET_MULTI_TOUCH = "com.mirrorpad.streamer.SET_MULTI_TOUCH"
+        const val ACTION_SET_EXPAND_43 = "com.mirrorpad.streamer.SET_EXPAND_43"
         const val ACTION_SET_RESOLUTION = "com.mirrorpad.streamer.SET_RESOLUTION"
         const val ACTION_REFRESH_NETWORK = "com.mirrorpad.streamer.REFRESH_NETWORK"
 
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_AUDIO_ENABLED = "audio_enabled"
+        const val EXTRA_INCLUDE_NOTIF_AUDIO = "include_notif_audio"
+        const val EXTRA_RELAY_NOTIF_SOUND = "relay_notif_sound"
+        const val EXTRA_RELAY_NOTIF_BANNER = "relay_notif_banner"
         const val EXTRA_CONTROL_ENABLED = "control_enabled"
+        const val EXTRA_MULTI_TOUCH_ENABLED = "multi_touch_enabled"
+        const val EXTRA_EXPAND_43 = "expand_43"
         const val EXTRA_MAX_RES = "max_res"
 
         private const val CHANNEL_ID = "mirrorpad_stream"
@@ -81,9 +99,13 @@ class MirrorStreamService : Service() {
         fun refreshStatus(context: Context) {
             val endpoints = NetworkInfoHelper.getLocalEndpoints()
             val acc = RemoteControlAccessibilityService.isServiceConnected()
+            val notifReady = MirrorNotificationListenerService.isNotificationAccessEnabled(context)
+            val can43 = DisplayAspectHelper.hasWriteSecureSettings(context)
             _uiState.value = _uiState.value.copy(
                 endpoints = endpoints,
-                accessibilityConnected = acc
+                accessibilityConnected = acc,
+                notificationAccessReady = notifReady,
+                canExpand43 = can43
             )
         }
     }
@@ -100,7 +122,12 @@ class MirrorStreamService : Service() {
     private var displayManager: DisplayManager? = null
 
     private var desiredAudio = true
+    private var includeNotificationAudio = true
+    private var relayNotificationSound = true
+    private var relayNotificationBanner = true
     private var desiredControl = true
+    private var desiredMultiTouch = true
+    private var desiredExpand43 = false
     private var maxLongEdge = 1280
     private var currentEncWidth = 0
     private var currentEncHeight = 0
@@ -128,6 +155,7 @@ class MirrorStreamService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        DisplayAspectHelper.restoreIfNeeded(this)
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
     }
@@ -145,9 +173,17 @@ class MirrorStreamService : Service() {
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 desiredAudio = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, true)
+                includeNotificationAudio = intent.getBooleanExtra(EXTRA_INCLUDE_NOTIF_AUDIO, true)
+                relayNotificationSound = intent.getBooleanExtra(EXTRA_RELAY_NOTIF_SOUND, true)
+                relayNotificationBanner = intent.getBooleanExtra(EXTRA_RELAY_NOTIF_BANNER, true)
                 desiredControl = intent.getBooleanExtra(EXTRA_CONTROL_ENABLED, true)
+                desiredMultiTouch = intent.getBooleanExtra(EXTRA_MULTI_TOUCH_ENABLED, true)
+                desiredExpand43 = intent.getBooleanExtra(EXTRA_EXPAND_43, false)
                 maxLongEdge = intent.getIntExtra(EXTRA_MAX_RES, 1280)
+
                 RemoteControlAccessibilityService.isControlAllowed = desiredControl
+                RemoteControlAccessibilityService.isMultiTouchAllowed = desiredMultiTouch
+                syncNotificationRelayFlags()
 
                 if (resultCode != Activity.RESULT_OK || data == null) {
                     stopSelf()
@@ -166,11 +202,43 @@ class MirrorStreamService : Service() {
                 setAudioEnabled(enabled)
             }
 
+            ACTION_SET_NOTIFICATION_AUDIO -> {
+                includeNotificationAudio = intent.getBooleanExtra(EXTRA_INCLUDE_NOTIF_AUDIO, true)
+                updateState { copy(includeNotificationAudio = includeNotificationAudio) }
+                if (_uiState.value.isStreaming && desiredAudio) {
+                    startAudioInternal()
+                }
+            }
+
+            ACTION_SET_NOTIFY_RELAY -> {
+                relayNotificationSound = intent.getBooleanExtra(EXTRA_RELAY_NOTIF_SOUND, relayNotificationSound)
+                relayNotificationBanner = intent.getBooleanExtra(EXTRA_RELAY_NOTIF_BANNER, relayNotificationBanner)
+                syncNotificationRelayFlags()
+                updateState {
+                    copy(
+                        relayNotificationSound = relayNotificationSound,
+                        relayNotificationBanner = relayNotificationBanner
+                    )
+                }
+                broadcastServerStatus()
+            }
+
             ACTION_SET_CONTROL -> {
                 desiredControl = intent.getBooleanExtra(EXTRA_CONTROL_ENABLED, true)
                 RemoteControlAccessibilityService.isControlAllowed = desiredControl
                 updateState { copy(controlEnabled = desiredControl) }
                 broadcastServerStatus()
+            }
+
+            ACTION_SET_MULTI_TOUCH -> {
+                desiredMultiTouch = intent.getBooleanExtra(EXTRA_MULTI_TOUCH_ENABLED, true)
+                RemoteControlAccessibilityService.isMultiTouchAllowed = desiredMultiTouch
+                updateState { copy(multiTouchEnabled = desiredMultiTouch) }
+            }
+
+            ACTION_SET_EXPAND_43 -> {
+                val enabled = intent.getBooleanExtra(EXTRA_EXPAND_43, false)
+                setExpand43Enabled(enabled)
             }
 
             ACTION_SET_RESOLUTION -> {
@@ -182,12 +250,7 @@ class MirrorStreamService : Service() {
             }
 
             ACTION_REFRESH_NETWORK -> {
-                updateState {
-                    copy(
-                        endpoints = NetworkInfoHelper.getLocalEndpoints(),
-                        accessibilityConnected = RemoteControlAccessibilityService.isServiceConnected()
-                    )
-                }
+                refreshStatus(this)
             }
         }
         return START_NOT_STICKY
@@ -206,6 +269,11 @@ class MirrorStreamService : Service() {
         }
     }
 
+    private fun syncNotificationRelayFlags() {
+        MirrorNotificationListenerService.relayNotificationSound = relayNotificationSound
+        MirrorNotificationListenerService.relayNotificationBanner = relayNotificationBanner
+    }
+
     private fun startStreaming(resultCode: Int, data: Intent) {
         stopStreamingInternal()
 
@@ -218,6 +286,10 @@ class MirrorStreamService : Service() {
         }
         projection.registerCallback(projectionCallback, mainHandler)
         mediaProjection = projection
+
+        if (desiredExpand43) {
+            desiredExpand43 = DisplayAspectHelper.set43DisplaySize(this, true)
+        }
 
         val tcp = MirrorTcpServer(
             port = MirrorProtocol.TCP_PORT,
@@ -234,14 +306,17 @@ class MirrorStreamService : Service() {
                     selectActiveCaptureMode()
                 }
             },
-            onTouch = { action, x, y ->
-                RemoteControlAccessibilityService.instance?.handleTouch(action, x, y)
+            onTouch = { pointerId, action, x, y ->
+                RemoteControlAccessibilityService.instance?.handleTouch(pointerId, action, x, y)
             },
             onNav = { action ->
                 RemoteControlAccessibilityService.instance?.performNavAction(action)
             },
             onSetAudio = { enabled ->
                 mainHandler.post { setAudioEnabled(enabled) }
+            },
+            onSetExpand43 = { enabled ->
+                mainHandler.post { setExpand43Enabled(enabled) }
             }
         )
         tcp.start()
@@ -250,7 +325,7 @@ class MirrorStreamService : Service() {
         val web = SafariWebServer(
             port = MirrorProtocol.WEB_PORT,
             onTouch = { action, x, y ->
-                RemoteControlAccessibilityService.instance?.handleTouch(action, x, y)
+                RemoteControlAccessibilityService.instance?.handleTouch(0, action, x, y)
             },
             onNav = { action ->
                 RemoteControlAccessibilityService.instance?.performNavAction(action)
@@ -296,6 +371,21 @@ class MirrorStreamService : Service() {
             startAudioInternal()
         }
 
+        MirrorNotificationListenerService.isStreamingActive = true
+        MirrorNotificationListenerService.onBannerEvent = { appName, title, text ->
+            val payload = JSONObject().apply {
+                put("app", appName)
+                put("title", title)
+                put("text", text)
+            }.toString().toByteArray(Charsets.UTF_8)
+            tcpServer?.broadcast(
+                MirrorProtocol.TYPE_NOTIFICATION_BANNER,
+                0,
+                System.nanoTime() / 1000L,
+                payload
+            )
+        }
+
         val broadcaster = DiscoveryBroadcaster(this) {
             DiscoveryBroadcaster.StatusSnapshot(
                 audioEnabled = desiredAudio && (audioStreamer?.isRunning() == true),
@@ -310,8 +400,15 @@ class MirrorStreamService : Service() {
             copy(
                 isStreaming = true,
                 audioEnabled = desiredAudio,
+                includeNotificationAudio = includeNotificationAudio,
+                relayNotificationSound = relayNotificationSound,
+                relayNotificationBanner = relayNotificationBanner,
+                notificationAccessReady = MirrorNotificationListenerService.isNotificationAccessEnabled(this@MirrorStreamService),
                 controlEnabled = desiredControl,
+                multiTouchEnabled = desiredMultiTouch,
                 accessibilityConnected = RemoteControlAccessibilityService.isServiceConnected(),
+                expand43Enabled = desiredExpand43,
+                canExpand43 = DisplayAspectHelper.hasWriteSecureSettings(this@MirrorStreamService),
                 endpoints = NetworkInfoHelper.getLocalEndpoints(),
                 videoWidth = w,
                 videoHeight = h,
@@ -320,6 +417,28 @@ class MirrorStreamService : Service() {
             )
         }
         updateNotificationText()
+    }
+
+    private fun setExpand43Enabled(enabled: Boolean) {
+        if (!DisplayAspectHelper.hasWriteSecureSettings(this)) {
+            desiredExpand43 = false
+            updateState {
+                copy(
+                    expand43Enabled = false,
+                    canExpand43 = false,
+                    statusMessage = "4:3 resize requires one-time ADB permission (WRITE_SECURE_SETTINGS)"
+                )
+            }
+            broadcastServerStatus()
+            return
+        }
+        val ok = DisplayAspectHelper.set43DisplaySize(this, enabled)
+        desiredExpand43 = if (ok) enabled else false
+        updateState { copy(expand43Enabled = desiredExpand43, canExpand43 = true) }
+        if (_uiState.value.isStreaming) {
+            mainHandler.postDelayed({ reconfigureVideoPipeline(force = true) }, 180L)
+        }
+        broadcastServerStatus()
     }
 
     private fun createH264Encoder(w: Int, h: Int, rot: Int): Surface? {
@@ -481,7 +600,7 @@ class MirrorStreamService : Service() {
                 updateState {
                     copy(
                         audioEnabled = false,
-                        statusMessage = "Grant Microphone permission to stream internal audio"
+                        statusMessage = "Grant audio permission to stream internal audio"
                     )
                 }
                 broadcastServerStatus()
@@ -521,6 +640,7 @@ class MirrorStreamService : Service() {
         audioStreamer?.stop()
         val streamer = AudioStreamer(
             mediaProjection = projection,
+            includeNotifications = includeNotificationAudio,
             onConfig = { sr, ch, bits ->
                 val payload = MirrorProtocol.buildAudioConfigPayload(sr, ch, bits)
                 tcpServer?.broadcast(
@@ -549,11 +669,16 @@ class MirrorStreamService : Service() {
         if (desiredAudio) flags = flags or 0x01
         if (desiredControl) flags = flags or 0x02
         if (acc) flags = flags or 0x04
+        if (desiredExpand43) flags = flags or 0x08
+        if (relayNotificationBanner) flags = flags or 0x10
 
         val json = JSONObject().apply {
             put("audio", desiredAudio)
             put("control", desiredControl)
             put("accessibility", acc)
+            put("expand43", desiredExpand43)
+            put("canExpand43", DisplayAspectHelper.hasWriteSecureSettings(this@MirrorStreamService))
+            put("notifyBanner", relayNotificationBanner)
             put("width", currentEncWidth)
             put("height", currentEncHeight)
         }.toString().toByteArray(Charsets.UTF_8)
@@ -579,6 +704,11 @@ class MirrorStreamService : Service() {
     }
 
     private fun stopStreamingInternal() {
+        MirrorNotificationListenerService.isStreamingActive = false
+        MirrorNotificationListenerService.onBannerEvent = null
+        DisplayAspectHelper.restoreIfNeeded(this)
+        desiredExpand43 = false
+
         discovery?.stop()
         discovery = null
         audioStreamer?.stop()
@@ -606,6 +736,7 @@ class MirrorStreamService : Service() {
         updateState {
             copy(
                 isStreaming = false,
+                expand43Enabled = false,
                 nativeClientCount = 0,
                 webClientCount = 0,
                 statusMessage = "Streaming stopped"

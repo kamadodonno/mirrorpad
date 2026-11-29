@@ -1,5 +1,6 @@
 <resources>
     <string name="app_name">MirrorPad</string>
     <string name="accessibility_service_label">MirrorPad Remote Touch Control</string>
-    <string name="accessibility_service_description">Allows your connected iPad to tap, swipe, and press navigation buttons on this Android phone while MirrorPad streaming is active.</string>
+    <string name="accessibility_service_description">Allows your connected iPad to tap, multi-touch, swipe, and press navigation buttons on this Android phone while MirrorPad streaming is active.</string>
+    <string name="notification_listener_label">MirrorPad Notification Sound &amp; Banner Relay</string>
 </resources>

@@ -14,6 +14,7 @@ final class H264VideoDecoderView: UIView {
 
     var onFrameRendered: ((Int) -> Void)?
     var onDecoderError: ((String) -> Void)?
+    var onVideoSizeChanged: ((CGSize) -> Void)?
 
     private(set) var videoSize: CGSize = CGSize(width: 9, height: 16)
     var isAspectFill: Bool = false {
@@ -43,13 +44,16 @@ final class H264VideoDecoderView: UIView {
         backgroundColor = UIColor.black
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
     }
 
     func updateConfig(width: Int, height: Int, sps: Data, pps: Data) {
         let newSize = CGSize(width: max(1, width), height: max(1, height))
         DispatchQueue.main.async {
-            self.videoSize = newSize
+            if self.videoSize != newSize {
+                self.videoSize = newSize
+                self.onVideoSizeChanged?(newSize)
+            }
         }
         decodeQueue.async { [weak self] in
             guard let self = self else { return }

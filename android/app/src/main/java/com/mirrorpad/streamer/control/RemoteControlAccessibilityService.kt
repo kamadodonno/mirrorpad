@@ -31,22 +31,29 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         @Volatile
         var isControlAllowed: Boolean = true
 
+        @Volatile
+        var isMultiTouchAllowed: Boolean = true
+
         fun isServiceConnected(): Boolean = instance != null
     }
+
+    private data class PointerTrack(
+        val pointerId: Int,
+        var downPoint: PointF,
+        var lastSentPoint: PointF,
+        var currentPoint: PointF,
+        var downTimeMs: Long,
+        var moved: Boolean = false,
+        var isDown: Boolean = true,
+        var activeStroke: GestureDescription.StrokeDescription? = null
+    )
 
     private var gestureThread: HandlerThread? = null
     private var gestureHandler: Handler? = null
 
-    private var downPoint = PointF(0f, 0f)
-    private var downTimeMs = 0L
-    private var dragging = false
-    private var activeStroke: GestureDescription.StrokeDescription? = null
+    private val activePointers = LinkedHashMap<Int, PointerTrack>()
     private var gestureInFlight = false
-    private var fingerDown = false
-    private var releasePending = false
-    private var lastDispatchedPoint = PointF(0f, 0f)
-    private var latestPoint = PointF(0f, 0f)
-    private val pendingMoves = ArrayList<PointF>()
+    private var continuousSession = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -73,69 +80,79 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         resetGestureState()
     }
 
-    fun handleTouch(action: Int, xNorm: Float, yNorm: Float) {
+    fun handleTouch(pointerId: Int, action: Int, xNorm: Float, yNorm: Float) {
         if (!isControlAllowed) return
+        val effectiveId = if (isMultiTouchAllowed) pointerId else 0
+        if (!isMultiTouchAllowed && pointerId != 0) return
+
         val handler = gestureHandler ?: return
         val pt = normalizedToScreen(xNorm, yNorm)
 
         handler.post {
             when (action) {
                 MirrorProtocol.TOUCH_DOWN -> {
-                    resetGestureState()
-                    fingerDown = true
-                    dragging = false
-                    downPoint = pt
-                    downTimeMs = System.currentTimeMillis()
-                    lastDispatchedPoint = pt
-                    latestPoint = pt
-                    pendingMoves.clear()
-                }
+                    val track = PointerTrack(
+                        pointerId = effectiveId,
+                        downPoint = pt,
+                        lastSentPoint = pt,
+                        currentPoint = pt,
+                        downTimeMs = System.currentTimeMillis()
+                    )
+                    activePointers[effectiveId] = track
 
-                MirrorProtocol.TOUCH_MOVE -> {
-                    if (!fingerDown) return@post
-                    latestPoint = pt
-                    if (!dragging) {
-                        val dist = hypot((pt.x - downPoint.x).toDouble(), (pt.y - downPoint.y).toDouble())
-                        if (dist >= 14.0) {
-                            dragging = true
-                            pendingMoves.add(pt)
-                            dispatchInitialDragStroke()
-                        }
-                    } else {
-                        pendingMoves.add(pt)
+                    if (activePointers.size > 1 && !continuousSession) {
+                        continuousSession = true
                         if (!gestureInFlight) {
-                            dispatchNextDragContinuation()
+                            dispatchMultiPointerStep()
                         }
                     }
                 }
 
-                MirrorProtocol.TOUCH_UP -> {
-                    if (!fingerDown) return@post
-                    latestPoint = pt
-                    fingerDown = false
-                    val heldMs = System.currentTimeMillis() - downTimeMs
+                MirrorProtocol.TOUCH_MOVE -> {
+                    val track = activePointers[effectiveId] ?: return@post
+                    track.currentPoint = pt
+                    if (!track.moved) {
+                        val dist = hypot(
+                            (pt.x - track.downPoint.x).toDouble(),
+                            (pt.y - track.downPoint.y).toDouble()
+                        )
+                        if (dist >= 12.0) {
+                            track.moved = true
+                            continuousSession = true
+                        }
+                    }
+                    if (continuousSession && !gestureInFlight) {
+                        dispatchMultiPointerStep()
+                    }
+                }
 
-                    if (!dragging) {
+                MirrorProtocol.TOUCH_UP -> {
+                    val track = activePointers[effectiveId] ?: return@post
+                    track.currentPoint = pt
+                    track.isDown = false
+
+                    if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
+                        val heldMs = System.currentTimeMillis() - track.downTimeMs
                         val tapDuration = if (heldMs >= 420L) 550L else 40L
+                        activePointers.clear()
                         dispatchSingleTap(pt, tapDuration)
                     } else {
-                        pendingMoves.add(pt)
-                        releasePending = true
+                        continuousSession = true
                         if (!gestureInFlight) {
-                            dispatchNextDragContinuation()
+                            dispatchMultiPointerStep()
                         }
                     }
                 }
 
                 MirrorProtocol.TOUCH_CANCEL -> {
-                    fingerDown = false
-                    if (dragging) {
-                        releasePending = true
-                        if (!gestureInFlight) {
-                            dispatchNextDragContinuation()
+                    val track = activePointers[effectiveId]
+                    if (track != null) {
+                        track.isDown = false
+                        if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
+                            activePointers.clear()
+                        } else if (!gestureInFlight) {
+                            dispatchMultiPointerStep()
                         }
-                    } else {
-                        resetGestureState()
                     }
                 }
             }
@@ -144,7 +161,6 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     fun performNavAction(action: Int) {
         if (!isControlAllowed) return
-        Log.d(TAG, "performNavAction: $action")
         when (action) {
             MirrorProtocol.NAV_BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
             MirrorProtocol.NAV_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
@@ -172,78 +188,100 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs, false)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = dispatchGesture(gesture, null, gestureHandler)
-        Log.d(TAG, "dispatchSingleTap (${pt.x}, ${pt.y}) dur=$durationMs ok=$ok")
+        try {
+            dispatchGesture(gesture, null, gestureHandler)
+        } catch (_: Exception) {
+        }
         resetGestureState()
     }
 
-    private fun dispatchInitialDragStroke() {
-        val path = Path().apply {
-            moveTo(downPoint.x, downPoint.y)
-            for (p in pendingMoves) {
-                lineTo(p.x, p.y)
-            }
-            lastDispatchedPoint = pendingMoves.lastOrNull() ?: downPoint
-            pendingMoves.clear()
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 30L, true)
-        activeStroke = stroke
-        gestureInFlight = true
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = dispatchGesture(gesture, gestureCallback, gestureHandler)
-        if (!ok) {
-            resetGestureState()
-        }
-    }
-
-    private fun dispatchNextDragContinuation() {
-        val prev = activeStroke
-        if (prev == null) {
+    private fun dispatchMultiPointerStep() {
+        if (activePointers.isEmpty()) {
             resetGestureState()
             return
         }
 
-        if (pendingMoves.isEmpty() && !releasePending) {
-            // Nothing new to draw yet; wait for next MOVE or UP.
-            return
-        }
+        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtLeast(1)
+        val builder = GestureDescription.Builder()
+        var added = 0
+        val toRemove = ArrayList<Int>()
 
-        val path = Path().apply {
-            moveTo(lastDispatchedPoint.x, lastDispatchedPoint.y)
-            if (pendingMoves.isNotEmpty()) {
-                for (p in pendingMoves) {
-                    lineTo(p.x, p.y)
+        for (track in activePointers.values) {
+            if (added >= maxStrokes) break
+            val from = track.lastSentPoint
+            val to = track.currentPoint
+            val path = Path().apply {
+                moveTo(from.x, from.y)
+                if (hypot((to.x - from.x).toDouble(), (to.y - from.y).toDouble()) < 0.25) {
+                    lineTo(from.x, from.y)
+                } else {
+                    lineTo(to.x, to.y)
                 }
-                lastDispatchedPoint = pendingMoves.last()
-                pendingMoves.clear()
+            }
+            val keepAlive = track.isDown
+            val duration = if (keepAlive) 28L else 20L
+            val nextStroke = try {
+                val prev = track.activeStroke
+                if (prev != null) {
+                    prev.continueStroke(path, 0L, duration, keepAlive)
+                } else {
+                    GestureDescription.StrokeDescription(path, 0L, duration, keepAlive)
+                }
+            } catch (_: Exception) {
+                GestureDescription.StrokeDescription(path, 0L, duration, keepAlive)
+            }
+
+            builder.addStroke(nextStroke)
+            added++
+            track.lastSentPoint = to
+            if (keepAlive) {
+                track.activeStroke = nextStroke
             } else {
-                lineTo(latestPoint.x, latestPoint.y)
-                lastDispatchedPoint = latestPoint
+                track.activeStroke = null
+                toRemove.add(track.pointerId)
             }
         }
 
-        val shouldContinue = fingerDown && !releasePending
-        val duration = if (shouldContinue) 28L else 20L
-        val nextStroke = prev.continueStroke(path, 0L, duration, shouldContinue)
-        activeStroke = if (shouldContinue) nextStroke else null
-        if (!shouldContinue) {
-            releasePending = false
+        for (id in toRemove) {
+            activePointers.remove(id)
         }
-        gestureInFlight = true
-        val gesture = GestureDescription.Builder().addStroke(nextStroke).build()
-        val ok = dispatchGesture(gesture, gestureCallback, gestureHandler)
-        if (!ok) {
+
+        if (added == 0) {
             resetGestureState()
+            return
+        }
+
+        gestureInFlight = true
+        val ok = try {
+            dispatchGesture(builder.build(), gestureCallback, gestureHandler)
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            // Reset stroke handles on OEM rejection while keeping any down fingers fresh
+            for (t in activePointers.values) {
+                t.activeStroke = null
+            }
+            gestureInFlight = false
+            if (activePointers.isEmpty()) {
+                continuousSession = false
+            }
         }
     }
 
     private val gestureCallback = object : GestureResultCallback() {
         override fun onCompleted(gestureDescription: GestureDescription?) {
             gestureInFlight = false
-            if (releasePending || pendingMoves.isNotEmpty()) {
-                dispatchNextDragContinuation()
-            } else if (!fingerDown) {
-                activeStroke = null
+            if (activePointers.isNotEmpty()) {
+                val hasPendingLift = activePointers.values.any { !it.isDown }
+                val hasMoved = activePointers.values.any {
+                    it.currentPoint.x != it.lastSentPoint.x || it.currentPoint.y != it.lastSentPoint.y
+                }
+                if (hasPendingLift || hasMoved || activePointers.size >= 1) {
+                    dispatchMultiPointerStep()
+                }
+            } else {
+                continuousSession = false
             }
         }
 
@@ -253,12 +291,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     private fun resetGestureState() {
-        activeStroke = null
+        activePointers.clear()
         gestureInFlight = false
-        fingerDown = false
-        dragging = false
-        releasePending = false
-        pendingMoves.clear()
+        continuousSession = false
     }
 
     private fun normalizedToScreen(xNorm: Float, yNorm: Float): PointF {

@@ -17,12 +17,14 @@ enum MirrorProtocol {
     static let typeAudioFrame: UInt8 = 0x04
     static let typeServerStatus: UInt8 = 0x05
     static let typePing: UInt8 = 0x06
+    static let typeNotificationBanner: UInt8 = 0x07
 
     // Client -> Server
     static let typeTouchEvent: UInt8 = 0x10
     static let typeNavAction: UInt8 = 0x11
     static let typeSetAudioStream: UInt8 = 0x12
     static let typePong: UInt8 = 0x14
+    static let typeSetExpand43: UInt8 = 0x15
 
     static let flagKeyframe: UInt8 = 0x01
 

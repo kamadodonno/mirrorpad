@@ -11,22 +11,64 @@ final class StreamViewController: UIViewController {
 
     private let statusOverlay = UILabel()
     private let menuToggleButton = UIButton(type: .system)
-    private let hudContainer = UIView()
 
-    private let controlButton = UIButton(type: .system)
-    private let audioButton = UIButton(type: .system)
-    private let fitFillButton = UIButton(type: .system)
-    private let backButton = UIButton(type: .system)
-    private let homeButton = UIButton(type: .system)
-    private let recentsButton = UIButton(type: .system)
-    private let hideHudButton = UIButton(type: .system)
-    private let disconnectButton = UIButton(type: .system)
+    // Side empty-space panels (used when video leaves left/right empty areas)
+    private let leftPanel = UIView()
+    private let rightPanel = UIView()
 
+    // Compact floating HUD (used when side panels are hidden or in Fill / 4:3 / Landscape-in-Portrait)
+    private let compactHud = UIView()
+    private let compactBottomNav = UIView()
+
+    // Notification banner pill
+    private let bannerButton = UIButton(type: .system)
+    private var bannerHideTimer: Timer?
+
+    // Side panel buttons
+    private let sideControlBtn = UIButton(type: .system)
+    private let sideMultiTouchBtn = UIButton(type: .system)
+    private let sideAudioBtn = UIButton(type: .system)
+    private let sideBannerToggleBtn = UIButton(type: .system)
+    private let sideNotifyShadeBtn = UIButton(type: .system)
+    private let sideVolUpBtn = UIButton(type: .system)
+    private let sideVolDownBtn = UIButton(type: .system)
+    private let sideExpand43Btn = UIButton(type: .system)
+    private let sideFitFillBtn = UIButton(type: .system)
+    private let sideSwapBtn = UIButton(type: .system)
+    private let sideHideBtn = UIButton(type: .system)
+    private let sideExitBtn = UIButton(type: .system)
+
+    private let navBackBtn = UIButton(type: .system)
+    private let navHomeBtn = UIButton(type: .system)
+    private let navAppsBtn = UIButton(type: .system)
+
+    // Compact HUD buttons
+    private let hudControlBtn = UIButton(type: .system)
+    private let hudMultiTouchBtn = UIButton(type: .system)
+    private let hudAudioBtn = UIButton(type: .system)
+    private let hudNotifyBtn = UIButton(type: .system)
+    private let hudFitFillBtn = UIButton(type: .system)
+    private let hudHideBtn = UIButton(type: .system)
+    private let hudExitBtn = UIButton(type: .system)
+
+    private let compactBackBtn = UIButton(type: .system)
+    private let compactHomeBtn = UIButton(type: .system)
+    private let compactAppsBtn = UIButton(type: .system)
+
+    // State toggles
     private var localControlEnabled = true
     private var serverControlEnabled = true
+    private var multiTouchEnabled = true
     private var audioStreamEnabled = true
-    private var hudVisible = true
-    private var hasActiveTouch = false
+    private var showBannersEnabled = true
+    private var serverNotifyBannerEnabled = true
+    private var expand43Enabled = false
+    private var canExpand43 = false
+    private var controlsVisible = true
+    private var swapSides = false
+
+    // Multi-touch pointer tracking (up to 5 fingers)
+    private var activeTouchIds: [UITouch: UInt8] = [:]
 
     init(host: String, port: UInt16) {
         self.host = host
@@ -53,14 +95,21 @@ final class StreamViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         UIApplication.shared.isIdleTimerDisabled = true
+        view.isMultipleTouchEnabled = true
         setupUI()
         connection.delegate = self
         connection.connect(host: host, port: port)
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        layoutControlsForEmptySpace()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         UIApplication.shared.isIdleTimerDisabled = false
+        bannerHideTimer?.invalidate()
     }
 
     deinit {
@@ -71,7 +120,8 @@ final class StreamViewController: UIViewController {
     private func setupUI() {
         view.backgroundColor = UIColor.black
 
-        videoView.translatesAutoresizingMaskIntoConstraints = false
+        videoView.frame = view.bounds
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         videoView.onFrameRendered = { [weak self] count in
             if count == 1 || count % 60 == 0 {
                 self?.statusOverlay.isHidden = true
@@ -81,96 +131,312 @@ final class StreamViewController: UIViewController {
             self?.statusOverlay.isHidden = false
             self?.statusOverlay.text = "Decoder: \(msg)"
         }
+        videoView.onVideoSizeChanged = { [weak self] _ in
+            self?.layoutControlsForEmptySpace()
+        }
         view.addSubview(videoView)
 
-        statusOverlay.translatesAutoresizingMaskIntoConstraints = false
-        statusOverlay.text = "Connecting to \(host):\(port)..."
-        statusOverlay.textColor = UIColor.white
-        statusOverlay.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
-        statusOverlay.backgroundColor = UIColor(white: 0.0, alpha: 0.72)
-        statusOverlay.textAlignment = .center
-        statusOverlay.layer.cornerRadius = 12
-        statusOverlay.layer.masksToBounds = true
-        view.addSubview(statusOverlay)
+        // Side panels
+        leftPanel.backgroundColor = UIColor.clear
+        rightPanel.backgroundColor = UIColor.clear
+        view.addSubview(leftPanel)
+        view.addSubview(rightPanel)
 
-        menuToggleButton.translatesAutoresizingMaskIntoConstraints = false
-        menuToggleButton.setTitle("Menu", for: .normal)
-        menuToggleButton.setTitleColor(UIColor.white, for: .normal)
-        menuToggleButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
-        menuToggleButton.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.72)
-        menuToggleButton.layer.cornerRadius = 15
-        menuToggleButton.layer.borderWidth = 1
-        menuToggleButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.25).cgColor
-        menuToggleButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
-        menuToggleButton.addTarget(self, action: #selector(toggleHudTapped), for: .touchUpInside)
-        view.addSubview(menuToggleButton)
+        setupLeftPanelContents()
+        setupRightPanelContents()
+        setupCompactHud()
+        setupCompactBottomNav()
+        setupBannerAndStatus()
 
-        hudContainer.translatesAutoresizingMaskIntoConstraints = false
-        hudContainer.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
-        hudContainer.layer.cornerRadius = 18
-        hudContainer.layer.borderWidth = 1
-        hudContainer.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
-        view.addSubview(hudContainer)
+        refreshAllButtons()
+        layoutControlsForEmptySpace()
+    }
 
-        configurePillButton(controlButton, title: "Control: ON", active: true, action: #selector(toggleControlTapped))
-        configurePillButton(audioButton, title: "Audio: ON", active: true, action: #selector(toggleAudioTapped))
-        configurePillButton(fitFillButton, title: "Fit", active: false, action: #selector(toggleFitFillTapped))
-        configurePillButton(backButton, title: "Back", active: false, action: #selector(backTapped))
-        configurePillButton(homeButton, title: "Home", active: false, action: #selector(homeTapped))
-        configurePillButton(recentsButton, title: "Apps", active: false, action: #selector(recentsTapped))
-        configurePillButton(hideHudButton, title: "Hide", active: false, action: #selector(toggleHudTapped))
-        configurePillButton(disconnectButton, title: "Exit", active: false, danger: true, action: #selector(disconnectTapped))
+    private func setupLeftPanelContents() {
+        stylePanelButton(sideControlBtn, title: "Control: ON", active: true, action: #selector(toggleControlTapped))
+        stylePanelButton(sideMultiTouchBtn, title: "Multi-Touch: ON", active: true, action: #selector(toggleMultiTouchTapped))
+        stylePanelButton(sideAudioBtn, title: "Audio: ON", active: true, action: #selector(toggleAudioTapped))
+        stylePanelButton(sideBannerToggleBtn, title: "Banners: ON", active: true, action: #selector(toggleBannersTapped))
+        stylePanelButton(sideNotifyShadeBtn, title: "Notifications", active: false, action: #selector(notificationsShadeTapped))
+        stylePanelButton(sideVolUpBtn, title: "Vol +", active: false, action: #selector(volUpTapped))
+        stylePanelButton(sideVolDownBtn, title: "Vol −", active: false, action: #selector(volDownTapped))
+        stylePanelButton(sideExpand43Btn, title: "4:3 Expand: OFF", active: false, action: #selector(toggleExpand43Tapped))
+        stylePanelButton(sideFitFillBtn, title: "Mode: Fit", active: false, action: #selector(toggleFitFillTapped))
+        stylePanelButton(sideSwapBtn, title: "Swap Sides", active: false, action: #selector(swapSidesTapped))
+        stylePanelButton(sideHideBtn, title: "Hide Panels", active: false, action: #selector(toggleControlsVisibilityTapped))
+        stylePanelButton(sideExitBtn, title: "Disconnect", active: false, danger: true, action: #selector(disconnectTapped))
+
+        let volRow = UIStackView(arrangedSubviews: [sideVolDownBtn, sideVolUpBtn])
+        volRow.axis = .horizontal
+        volRow.spacing = 8
+        volRow.distribution = .fillEqually
+
+        let stack = UIStackView(arrangedSubviews: [
+            sideControlBtn,
+            sideMultiTouchBtn,
+            sideAudioBtn,
+            sideBannerToggleBtn,
+            sideNotifyShadeBtn,
+            volRow,
+            sideExpand43Btn,
+            sideFitFillBtn,
+            sideSwapBtn,
+            sideHideBtn,
+            sideExitBtn
+        ])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.distribution = .fill
+        leftPanel.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leftPanel.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: leftPanel.trailingAnchor, constant: -12),
+            stack.centerYAnchor.constraint(equalTo: leftPanel.centerYAnchor),
+            stack.topAnchor.constraint(greaterThanOrEqualTo: leftPanel.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: leftPanel.bottomAnchor, constant: -16)
+        ])
+    }
+
+    private func setupRightPanelContents() {
+        styleThumbNavButton(navBackBtn, title: "◀  Back", action: #selector(backTapped))
+        styleThumbNavButton(navHomeBtn, title: "●  Home", action: #selector(homeTapped))
+        styleThumbNavButton(navAppsBtn, title: "▢  Apps", action: #selector(recentsTapped))
+
+        let hint = UILabel()
+        hint.text = "NAVIGATION"
+        hint.font = UIFont.systemFont(ofSize: 11, weight: .bold)
+        hint.textColor = UIColor(white: 1.0, alpha: 0.45)
+        hint.textAlignment = .center
+
+        let navStack = UIStackView(arrangedSubviews: [hint, navAppsBtn, navHomeBtn, navBackBtn])
+        navStack.translatesAutoresizingMaskIntoConstraints = false
+        navStack.axis = .vertical
+        navStack.spacing = 12
+        rightPanel.addSubview(navStack)
+
+        NSLayoutConstraint.activate([
+            navStack.leadingAnchor.constraint(equalTo: rightPanel.leadingAnchor, constant: 12),
+            navStack.trailingAnchor.constraint(equalTo: rightPanel.trailingAnchor, constant: -12),
+            navStack.bottomAnchor.constraint(equalTo: rightPanel.bottomAnchor, constant: -24),
+            navBackBtn.heightAnchor.constraint(equalToConstant: 54),
+            navHomeBtn.heightAnchor.constraint(equalToConstant: 54),
+            navAppsBtn.heightAnchor.constraint(equalToConstant: 54)
+        ])
+    }
+
+    private func setupCompactHud() {
+        compactHud.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
+        compactHud.layer.cornerRadius = 18
+        compactHud.layer.borderWidth = 1
+        compactHud.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
+        view.addSubview(compactHud)
+
+        stylePillButton(hudControlBtn, title: "Control", active: true, action: #selector(toggleControlTapped))
+        stylePillButton(hudMultiTouchBtn, title: "Multi", active: true, action: #selector(toggleMultiTouchTapped))
+        stylePillButton(hudAudioBtn, title: "Audio", active: true, action: #selector(toggleAudioTapped))
+        stylePillButton(hudNotifyBtn, title: "Notify", active: false, action: #selector(notificationsShadeTapped))
+        stylePillButton(hudFitFillBtn, title: "Fit", active: false, action: #selector(toggleFitFillTapped))
+        stylePillButton(hudHideBtn, title: "Hide", active: false, action: #selector(toggleControlsVisibilityTapped))
+        stylePillButton(hudExitBtn, title: "Exit", active: false, danger: true, action: #selector(disconnectTapped))
 
         let row = UIStackView(arrangedSubviews: [
-            controlButton,
-            audioButton,
-            backButton,
-            homeButton,
-            recentsButton,
-            fitFillButton,
-            hideHudButton,
-            disconnectButton
+            hudControlBtn,
+            hudMultiTouchBtn,
+            hudAudioBtn,
+            hudNotifyBtn,
+            hudFitFillBtn,
+            hudHideBtn,
+            hudExitBtn
         ])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.axis = .horizontal
         row.spacing = 6
         row.alignment = .center
-        row.distribution = .fillProportionally
-        hudContainer.addSubview(row)
-
-        let hudCenterX = hudContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor)
-        hudCenterX.priority = .defaultHigh
+        compactHud.addSubview(row)
 
         NSLayoutConstraint.activate([
-            videoView.topAnchor.constraint(equalTo: view.topAnchor),
-            videoView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            videoView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            videoView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            statusOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            statusOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            statusOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            statusOverlay.heightAnchor.constraint(equalToConstant: 44),
-
-            menuToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
-            menuToggleButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-
-            hudContainer.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
-            hudCenterX,
-            hudContainer.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
-            hudContainer.trailingAnchor.constraint(lessThanOrEqualTo: menuToggleButton.leadingAnchor, constant: -8),
-
-            row.topAnchor.constraint(equalTo: hudContainer.topAnchor, constant: 6),
-            row.bottomAnchor.constraint(equalTo: hudContainer.bottomAnchor, constant: -6),
-            row.leadingAnchor.constraint(equalTo: hudContainer.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: hudContainer.trailingAnchor, constant: -8)
+            row.topAnchor.constraint(equalTo: compactHud.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: compactHud.bottomAnchor, constant: -6),
+            row.leadingAnchor.constraint(equalTo: compactHud.leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: compactHud.trailingAnchor, constant: -8)
         ])
-
-        refreshControlButtons()
-        updateHudVisibility()
     }
 
-    private func configurePillButton(
+    private func setupCompactBottomNav() {
+        compactBottomNav.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
+        compactBottomNav.layer.cornerRadius = 22
+        compactBottomNav.layer.borderWidth = 1
+        compactBottomNav.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
+        view.addSubview(compactBottomNav)
+
+        styleThumbNavButton(compactBackBtn, title: "◀ Back", action: #selector(backTapped))
+        styleThumbNavButton(compactHomeBtn, title: "● Home", action: #selector(homeTapped))
+        styleThumbNavButton(compactAppsBtn, title: "▢ Apps", action: #selector(recentsTapped))
+
+        let row = UIStackView(arrangedSubviews: [compactBackBtn, compactHomeBtn, compactAppsBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.axis = .horizontal
+        row.spacing = 10
+        row.distribution = .fillEqually
+        compactBottomNav.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: compactBottomNav.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: compactBottomNav.bottomAnchor, constant: -6),
+            row.leadingAnchor.constraint(equalTo: compactBottomNav.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: compactBottomNav.trailingAnchor, constant: -10),
+            compactBackBtn.heightAnchor.constraint(equalToConstant: 42),
+            compactHomeBtn.heightAnchor.constraint(equalToConstant: 42),
+            compactAppsBtn.heightAnchor.constraint(equalToConstant: 42)
+        ])
+    }
+
+    private func setupBannerAndStatus() {
+        statusOverlay.translatesAutoresizingMaskIntoConstraints = false
+        statusOverlay.text = "Connecting to \(host):\(port)..."
+        statusOverlay.textColor = UIColor.white
+        statusOverlay.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        statusOverlay.backgroundColor = UIColor(white: 0.0, alpha: 0.78)
+        statusOverlay.textAlignment = .center
+        statusOverlay.numberOfLines = 2
+        statusOverlay.layer.cornerRadius = 12
+        statusOverlay.layer.masksToBounds = true
+        view.addSubview(statusOverlay)
+
+        menuToggleButton.setTitle("Menu", for: .normal)
+        menuToggleButton.setTitleColor(UIColor.white, for: .normal)
+        menuToggleButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+        menuToggleButton.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.78)
+        menuToggleButton.layer.cornerRadius = 15
+        menuToggleButton.layer.borderWidth = 1
+        menuToggleButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.25).cgColor
+        menuToggleButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
+        menuToggleButton.addTarget(self, action: #selector(toggleControlsVisibilityTapped), for: .touchUpInside)
+        view.addSubview(menuToggleButton)
+
+        bannerButton.isHidden = true
+        bannerButton.setTitleColor(UIColor.white, for: .normal)
+        bannerButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        bannerButton.titleLabel?.numberOfLines = 2
+        bannerButton.titleLabel?.textAlignment = .center
+        bannerButton.backgroundColor = UIColor(red: 0.08, green: 0.14, blue: 0.25, alpha: 0.94)
+        bannerButton.layer.cornerRadius = 16
+        bannerButton.layer.borderWidth = 1
+        bannerButton.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.6).cgColor
+        bannerButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        bannerButton.addTarget(self, action: #selector(bannerTapped), for: .touchUpInside)
+        view.addSubview(bannerButton)
+
+        NSLayoutConstraint.activate([
+            statusOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            statusOverlay.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
+            statusOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
+            statusOverlay.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    private func layoutControlsForEmptySpace() {
+        let bounds = view.bounds
+        let videoRect = videoView.activeVideoRect()
+        let leftEmpty = videoRect.minX
+        let rightEmpty = bounds.width - videoRect.maxX
+        let hasSideEmptySpace = !videoView.isAspectFill && leftEmpty >= 110 && rightEmpty >= 110
+
+        menuToggleButton.sizeToFit()
+        let menuW = max(68, menuToggleButton.bounds.width)
+        menuToggleButton.frame = CGRect(x: bounds.width - menuW - 14, y: 12, width: menuW, height: 32)
+
+        let bannerW = min(bounds.width - 32, 420)
+        bannerButton.frame = CGRect(x: (bounds.width - bannerW) * 0.5, y: 52, width: bannerW, height: 50)
+
+        if !controlsVisible {
+            leftPanel.isHidden = true
+            rightPanel.isHidden = true
+            compactHud.isHidden = true
+            compactBottomNav.isHidden = true
+            menuToggleButton.isHidden = false
+            menuToggleButton.setTitle("Menu", for: .normal)
+            return
+        }
+
+        if hasSideEmptySpace {
+            // Put controls in empty left & right areas (zero overlap with mirrored phone screen!)
+            let leftFrame = CGRect(x: 0, y: 0, width: leftEmpty, height: bounds.height)
+            let rightFrame = CGRect(x: videoRect.maxX, y: 0, width: rightEmpty, height: bounds.height)
+            leftPanel.frame = swapSides ? rightFrame : leftFrame
+            rightPanel.frame = swapSides ? leftFrame : rightFrame
+            leftPanel.isHidden = false
+            rightPanel.isHidden = false
+            compactHud.isHidden = true
+            compactBottomNav.isHidden = true
+            menuToggleButton.isHidden = true
+        } else {
+            // No side empty space (e.g. Fill mode, 4:3 Expand, or Landscape video in Portrait iPad)
+            leftPanel.isHidden = true
+            rightPanel.isHidden = true
+            compactHud.isHidden = false
+            compactBottomNav.isHidden = false
+            menuToggleButton.isHidden = false
+            menuToggleButton.setTitle("Hide", for: .normal)
+
+            let hudSize = compactHud.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            let hudW = min(hudSize.width, bounds.width - 104)
+            compactHud.frame = CGRect(
+                x: max(12, (bounds.width - hudW) * 0.5),
+                y: 12,
+                width: hudW,
+                height: max(40, hudSize.height)
+            )
+
+            let navW = min(360, bounds.width - 28)
+            compactBottomNav.frame = CGRect(
+                x: (bounds.width - navW) * 0.5,
+                y: bounds.height - 68,
+                width: navW,
+                height: 54
+            )
+        }
+    }
+
+    private func stylePanelButton(
+        _ btn: UIButton,
+        title: String,
+        active: Bool,
+        danger: Bool = false,
+        action: Selector
+    ) {
+        btn.setTitle(title, for: .normal)
+        btn.setTitleColor(UIColor.white, for: .normal)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        btn.titleLabel?.adjustsFontSizeToFitWidth = true
+        btn.titleLabel?.minimumScaleFactor = 0.75
+        btn.layer.cornerRadius = 12
+        btn.layer.borderWidth = 1
+        btn.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
+        btn.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        btn.backgroundColor = danger
+            ? UIColor(red: 0.72, green: 0.15, blue: 0.15, alpha: 1.0)
+            : (active
+                ? UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
+                : UIColor(red: 0.11, green: 0.15, blue: 0.22, alpha: 1.0))
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func styleThumbNavButton(_ btn: UIButton, title: String, action: Selector) {
+        btn.setTitle(title, for: .normal)
+        btn.setTitleColor(UIColor.white, for: .normal)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .bold)
+        btn.backgroundColor = UIColor(red: 0.12, green: 0.18, blue: 0.28, alpha: 0.95)
+        btn.layer.cornerRadius = 16
+        btn.layer.borderWidth = 1
+        btn.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.4).cgColor
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func stylePillButton(
         _ btn: UIButton,
         title: String,
         active: Bool,
@@ -181,7 +447,7 @@ final class StreamViewController: UIViewController {
         btn.setTitleColor(UIColor.white, for: .normal)
         btn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
         btn.layer.cornerRadius = 13
-        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 9, bottom: 6, right: 9)
         btn.backgroundColor = danger
             ? UIColor(red: 0.78, green: 0.16, blue: 0.16, alpha: 1.0)
             : (active
@@ -190,63 +456,137 @@ final class StreamViewController: UIViewController {
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    private func refreshControlButtons() {
+    private func refreshAllButtons() {
         let effectiveControl = localControlEnabled && serverControlEnabled
+        let activeColor = UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
+        let offColor = UIColor(red: 0.11, green: 0.15, blue: 0.22, alpha: 1.0)
+        let warnColor = UIColor(red: 0.55, green: 0.18, blue: 0.18, alpha: 1.0)
+        let phoneOffColor = UIColor(red: 0.35, green: 0.22, blue: 0.10, alpha: 1.0)
+
         if !serverControlEnabled {
-            controlButton.setTitle("Control: Phone Off", for: .normal)
-            controlButton.backgroundColor = UIColor(red: 0.35, green: 0.22, blue: 0.10, alpha: 1.0)
-        } else if localControlEnabled {
-            controlButton.setTitle("Control: ON", for: .normal)
-            controlButton.backgroundColor = UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
+            sideControlBtn.setTitle("Control: Phone Off", for: .normal)
+            sideControlBtn.backgroundColor = phoneOffColor
+            hudControlBtn.setTitle("Phone Off", for: .normal)
+            hudControlBtn.backgroundColor = phoneOffColor
         } else {
-            controlButton.setTitle("Control: OFF", for: .normal)
-            controlButton.backgroundColor = UIColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 1.0)
+            sideControlBtn.setTitle(localControlEnabled ? "Control: ON" : "Control: OFF", for: .normal)
+            sideControlBtn.backgroundColor = localControlEnabled ? activeColor : offColor
+            hudControlBtn.setTitle(localControlEnabled ? "Control: ON" : "Control: OFF", for: .normal)
+            hudControlBtn.backgroundColor = localControlEnabled ? activeColor : offColor
         }
 
-        backButton.isEnabled = effectiveControl
-        homeButton.isEnabled = effectiveControl
-        recentsButton.isEnabled = effectiveControl
-        let navAlpha: CGFloat = effectiveControl ? 1.0 : 0.45
-        backButton.alpha = navAlpha
-        homeButton.alpha = navAlpha
-        recentsButton.alpha = navAlpha
+        sideMultiTouchBtn.setTitle(multiTouchEnabled ? "Multi-Touch: ON" : "Multi-Touch: OFF", for: .normal)
+        sideMultiTouchBtn.backgroundColor = multiTouchEnabled ? activeColor : offColor
+        sideMultiTouchBtn.isEnabled = effectiveControl
+        sideMultiTouchBtn.alpha = effectiveControl ? 1.0 : 0.45
 
-        if audioStreamEnabled {
-            audioButton.setTitle("Audio: ON", for: .normal)
-            audioButton.backgroundColor = UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
+        hudMultiTouchBtn.setTitle(multiTouchEnabled ? "Multi: ON" : "Multi: OFF", for: .normal)
+        hudMultiTouchBtn.backgroundColor = multiTouchEnabled ? activeColor : offColor
+        hudMultiTouchBtn.isEnabled = effectiveControl
+        hudMultiTouchBtn.alpha = effectiveControl ? 1.0 : 0.45
+
+        sideAudioBtn.setTitle(audioStreamEnabled ? "Audio: ON" : "Audio: Cancelled", for: .normal)
+        sideAudioBtn.backgroundColor = audioStreamEnabled ? activeColor : warnColor
+        hudAudioBtn.setTitle(audioStreamEnabled ? "Audio: ON" : "Audio: OFF", for: .normal)
+        hudAudioBtn.backgroundColor = audioStreamEnabled ? activeColor : warnColor
+
+        sideBannerToggleBtn.setTitle(showBannersEnabled ? "Banners: ON" : "Banners: OFF", for: .normal)
+        sideBannerToggleBtn.backgroundColor = showBannersEnabled ? activeColor : offColor
+
+        if canExpand43 {
+            sideExpand43Btn.setTitle(expand43Enabled ? "4:3 Expand: ON" : "4:3 Expand: OFF", for: .normal)
+            sideExpand43Btn.backgroundColor = expand43Enabled ? activeColor : offColor
+            sideExpand43Btn.alpha = 1.0
         } else {
-            audioButton.setTitle("Audio: Cancelled", for: .normal)
-            audioButton.backgroundColor = UIColor(red: 0.55, green: 0.18, blue: 0.18, alpha: 1.0)
+            sideExpand43Btn.setTitle("4:3 Expand (ADB)", for: .normal)
+            sideExpand43Btn.backgroundColor = offColor
+            sideExpand43Btn.alpha = 0.65
         }
 
-        fitFillButton.setTitle(videoView.isAspectFill ? "Fill" : "Fit", for: .normal)
+        sideFitFillBtn.setTitle(videoView.isAspectFill ? "Mode: Fill" : "Mode: Fit", for: .normal)
+        hudFitFillBtn.setTitle(videoView.isAspectFill ? "Fill" : "Fit", for: .normal)
+
+        [navBackBtn, navHomeBtn, navAppsBtn, compactBackBtn, compactHomeBtn, compactAppsBtn, sideNotifyShadeBtn, hudNotifyBtn].forEach {
+            $0.isEnabled = effectiveControl
+            $0.alpha = effectiveControl ? 1.0 : 0.45
+        }
     }
 
-    private func updateHudVisibility() {
-        hudContainer.isHidden = !hudVisible
-        menuToggleButton.setTitle(hudVisible ? "Hide" : "Menu", for: .normal)
+    @objc private func toggleControlsVisibilityTapped() {
+        controlsVisible.toggle()
+        layoutControlsForEmptySpace()
     }
 
-    @objc private func toggleHudTapped() {
-        hudVisible.toggle()
-        updateHudVisibility()
+    @objc private func swapSidesTapped() {
+        swapSides.toggle()
+        layoutControlsForEmptySpace()
     }
 
     @objc private func toggleControlTapped() {
         localControlEnabled.toggle()
-        refreshControlButtons()
+        refreshAllButtons()
+    }
+
+    @objc private func toggleMultiTouchTapped() {
+        multiTouchEnabled.toggle()
+        if !multiTouchEnabled {
+            activeTouchIds.removeAll()
+        }
+        refreshAllButtons()
     }
 
     @objc private func toggleAudioTapped() {
         audioStreamEnabled.toggle()
         audioPlayer.setMuted(!audioStreamEnabled)
         connection.sendSetAudioEnabled(audioStreamEnabled)
-        refreshControlButtons()
+        refreshAllButtons()
+    }
+
+    @objc private func toggleBannersTapped() {
+        showBannersEnabled.toggle()
+        if !showBannersEnabled {
+            bannerButton.isHidden = true
+        }
+        refreshAllButtons()
+    }
+
+    @objc private func toggleExpand43Tapped() {
+        if !canExpand43 {
+            let alert = UIAlertController(
+                title: "4:3 Expand Needs One-Time Setup",
+                message: "Enable 'Expand Phone to 4:3 iPad Ratio' in the MirrorPad Android app first (uses a one-time ADB permission that works even with Developer Mode turned off).",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+            present(alert, animated: true, completion: nil)
+            return
+        }
+        expand43Enabled.toggle()
+        connection.sendSetExpand43(expand43Enabled)
+        refreshAllButtons()
     }
 
     @objc private func toggleFitFillTapped() {
         videoView.isAspectFill.toggle()
-        refreshControlButtons()
+        refreshAllButtons()
+        layoutControlsForEmptySpace()
+    }
+
+    @objc private func notificationsShadeTapped() {
+        connection.sendNav(.notifications)
+    }
+
+    @objc private func bannerTapped() {
+        bannerButton.isHidden = true
+        connection.sendNav(.notifications)
+    }
+
+    @objc private func volUpTapped() {
+        connection.sendNav(.volUp)
+    }
+
+    @objc private func volDownTapped() {
+        connection.sendNav(.volDown)
     }
 
     @objc private func backTapped() {
@@ -267,39 +607,61 @@ final class StreamViewController: UIViewController {
         dismiss(animated: true, completion: nil)
     }
 
-    // MARK: - Touch Forwarding to Android
+    // MARK: - Multi-Touch Forwarding to Android
+    private func allocatePointerId() -> UInt8? {
+        let used = Set(activeTouchIds.values)
+        for id in UInt8(0)..<UInt8(5) {
+            if !used.contains(id) {
+                return id
+            }
+        }
+        return nil
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
         if !localControlEnabled || !serverControlEnabled {
-            hudVisible.toggle()
-            updateHudVisibility()
+            controlsVisible.toggle()
+            layoutControlsForEmptySpace()
             return
         }
-        let loc = touch.location(in: videoView)
-        let norm = videoView.normalizedPoint(for: loc)
-        hasActiveTouch = true
-        connection.sendTouch(action: .down, xNorm: Float(norm.x), yNorm: Float(norm.y))
+
+        for touch in touches {
+            if !multiTouchEnabled && !activeTouchIds.isEmpty {
+                continue
+            }
+            guard let ptrId = allocatePointerId() else { continue }
+            activeTouchIds[touch] = ptrId
+            let loc = touch.location(in: videoView)
+            let norm = videoView.normalizedPoint(for: loc)
+            connection.sendTouch(pointerId: ptrId, action: .down, xNorm: Float(norm.x), yNorm: Float(norm.y))
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard hasActiveTouch, localControlEnabled, serverControlEnabled, let touch = touches.first else { return }
-        let loc = touch.location(in: videoView)
-        let norm = videoView.normalizedPoint(for: loc)
-        connection.sendTouch(action: .move, xNorm: Float(norm.x), yNorm: Float(norm.y))
+        guard localControlEnabled, serverControlEnabled else { return }
+        for touch in touches {
+            guard let ptrId = activeTouchIds[touch] else { continue }
+            let loc = touch.location(in: videoView)
+            let norm = videoView.normalizedPoint(for: loc)
+            connection.sendTouch(pointerId: ptrId, action: .move, xNorm: Float(norm.x), yNorm: Float(norm.y))
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard hasActiveTouch, let touch = touches.first else { return }
-        hasActiveTouch = false
-        let loc = touch.location(in: videoView)
-        let norm = videoView.normalizedPoint(for: loc)
-        connection.sendTouch(action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
+        for touch in touches {
+            guard let ptrId = activeTouchIds.removeValue(forKey: touch) else { continue }
+            let loc = touch.location(in: videoView)
+            let norm = videoView.normalizedPoint(for: loc)
+            connection.sendTouch(pointerId: ptrId, action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if hasActiveTouch {
-            hasActiveTouch = false
-            connection.sendTouch(action: .cancel, xNorm: 0.5, yNorm: 0.5)
+        for touch in touches {
+            guard let ptrId = activeTouchIds.removeValue(forKey: touch) else { continue }
+            let loc = touch.location(in: videoView)
+            let norm = videoView.normalizedPoint(for: loc)
+            connection.sendTouch(pointerId: ptrId, action: .cancel, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
 }
@@ -313,6 +675,7 @@ extension StreamViewController: MirrorConnectionDelegate {
     func mirrorConnectionDidDisconnect(errorMessage: String?) {
         audioPlayer.stop()
         videoView.flush()
+        activeTouchIds.removeAll()
         let msg = errorMessage ?? "Disconnected from phone"
         statusOverlay.isHidden = false
         statusOverlay.text = msg
@@ -345,7 +708,7 @@ extension StreamViewController: MirrorConnectionDelegate {
             self.audioStreamEnabled = enabled
             self.audioPlayer.configure(sampleRate: sampleRate, channels: channels, bitsPerSample: bitsPerSample)
             self.audioPlayer.setMuted(!enabled)
-            self.refreshControlButtons()
+            self.refreshAllButtons()
         }
     }
 
@@ -353,15 +716,38 @@ extension StreamViewController: MirrorConnectionDelegate {
         audioPlayer.enqueuePCM(pcmData)
     }
 
-    func mirrorConnectionDidReceiveServerStatus(audioEnabled: Bool, controlEnabled: Bool, accessibilityReady: Bool) {
+    func mirrorConnectionDidReceiveServerStatus(
+        audioEnabled: Bool,
+        controlEnabled: Bool,
+        accessibilityReady: Bool,
+        expand43: Bool,
+        canExpand43: Bool,
+        notifyBanner: Bool
+    ) {
         DispatchQueue.main.async {
             self.audioStreamEnabled = audioEnabled
             self.serverControlEnabled = controlEnabled
+            self.expand43Enabled = expand43
+            self.canExpand43 = canExpand43
+            self.serverNotifyBannerEnabled = notifyBanner
             self.audioPlayer.setMuted(!audioEnabled)
-            self.refreshControlButtons()
+            self.refreshAllButtons()
             if !accessibilityReady && controlEnabled {
                 self.statusOverlay.isHidden = false
                 self.statusOverlay.text = "Enable Accessibility on Android for Touch"
+            }
+        }
+    }
+
+    func mirrorConnectionDidReceiveNotificationBanner(appName: String, title: String, text: String) {
+        DispatchQueue.main.async {
+            guard self.showBannersEnabled && self.serverNotifyBannerEnabled else { return }
+            let body = [title, text].filter { !$0.isEmpty }.joined(separator: " — ")
+            self.bannerButton.setTitle("\(appName): \(body)", for: .normal)
+            self.bannerButton.isHidden = false
+            self.bannerHideTimer?.invalidate()
+            self.bannerHideTimer = Timer.scheduledTimer(withTimeInterval: 4.5, repeats: false) { [weak self] _ in
+                self?.bannerButton.isHidden = true
             }
         }
     }

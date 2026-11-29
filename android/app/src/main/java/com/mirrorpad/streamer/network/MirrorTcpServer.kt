@@ -16,9 +16,10 @@ class MirrorTcpServer(
     private val port: Int,
     private val onClientConnected: (ClientSession) -> Unit,
     private val onClientCountChanged: (Int) -> Unit,
-    private val onTouch: (action: Int, xNorm: Float, yNorm: Float) -> Unit,
+    private val onTouch: (pointerId: Int, action: Int, xNorm: Float, yNorm: Float) -> Unit,
     private val onNav: (action: Int) -> Unit,
-    private val onSetAudio: (enabled: Boolean) -> Unit
+    private val onSetAudio: (enabled: Boolean) -> Unit,
+    private val onSetExpand43: (enabled: Boolean) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -124,7 +125,6 @@ class MirrorTcpServer(
             if (!alive.get()) return
             if (queue.remainingCapacity() == 0) {
                 if (isDroppableVideo) {
-                    // Drop oldest queued droppable frame to avoid latency buildup
                     return
                 }
                 queue.poll()
@@ -137,10 +137,10 @@ class MirrorTcpServer(
                 MirrorProtocol.TYPE_TOUCH_EVENT -> {
                     if (pkt.payload.size >= 9) {
                         val buf = ByteBuffer.wrap(pkt.payload).order(ByteOrder.BIG_ENDIAN)
-                        buf.get() // pointerId
+                        val pointerId = buf.get().toInt() and 0xFF
                         val xNorm = buf.float
                         val yNorm = buf.float
-                        onTouch(pkt.flags.toInt() and 0xFF, xNorm, yNorm)
+                        onTouch(pointerId, pkt.flags.toInt() and 0xFF, xNorm, yNorm)
                     }
                 }
 
@@ -150,6 +150,10 @@ class MirrorTcpServer(
 
                 MirrorProtocol.TYPE_SET_AUDIO_STREAM -> {
                     onSetAudio((pkt.flags.toInt() and 0x01) != 0)
+                }
+
+                MirrorProtocol.TYPE_SET_EXPAND_43 -> {
+                    onSetExpand43((pkt.flags.toInt() and 0x01) != 0)
                 }
 
                 MirrorProtocol.TYPE_PING -> {

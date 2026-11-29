@@ -37,9 +37,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TouchApp
@@ -71,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +82,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mirrorpad.streamer.control.RemoteControlAccessibilityService
 import com.mirrorpad.streamer.network.LocalEndpoint
+import com.mirrorpad.streamer.notifications.MirrorNotificationListenerService
 import com.mirrorpad.streamer.protocol.MirrorProtocol
 import com.mirrorpad.streamer.service.MirrorStreamService
 import kotlinx.coroutines.delay
@@ -118,13 +122,23 @@ private fun MirrorPadScreen() {
     val state by MirrorStreamService.uiState.collectAsStateWithLifecycle()
 
     var audioPref by remember { mutableStateOf(true) }
+    var notifAudioPref by remember { mutableStateOf(true) }
+    var relaySoundPref by remember { mutableStateOf(true) }
+    var relayBannerPref by remember { mutableStateOf(true) }
     var controlPref by remember { mutableStateOf(true) }
+    var multiTouchPref by remember { mutableStateOf(true) }
+    var expand43Pref by remember { mutableStateOf(false) }
     var maxResPref by remember { mutableIntStateOf(1280) }
 
     LaunchedEffect(state.isStreaming) {
         if (state.isStreaming) {
             audioPref = state.audioEnabled
+            notifAudioPref = state.includeNotificationAudio
+            relaySoundPref = state.relayNotificationSound
+            relayBannerPref = state.relayNotificationBanner
             controlPref = state.controlEnabled
+            multiTouchPref = state.multiTouchEnabled
+            expand43Pref = state.expand43Enabled
             maxResPref = state.maxResolution
         }
         while (true) {
@@ -142,7 +156,12 @@ private fun MirrorPadScreen() {
                 putExtra(MirrorStreamService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(MirrorStreamService.EXTRA_RESULT_DATA, result.data)
                 putExtra(MirrorStreamService.EXTRA_AUDIO_ENABLED, audioPref)
+                putExtra(MirrorStreamService.EXTRA_INCLUDE_NOTIF_AUDIO, notifAudioPref)
+                putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_SOUND, relaySoundPref)
+                putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_BANNER, relayBannerPref)
                 putExtra(MirrorStreamService.EXTRA_CONTROL_ENABLED, controlPref)
+                putExtra(MirrorStreamService.EXTRA_MULTI_TOUCH_ENABLED, multiTouchPref)
+                putExtra(MirrorStreamService.EXTRA_EXPAND_43, expand43Pref)
                 putExtra(MirrorStreamService.EXTRA_MAX_RES, maxResPref)
             }
             ContextCompat.startForegroundService(context, intent)
@@ -211,7 +230,6 @@ private fun MirrorPadScreen() {
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -225,7 +243,7 @@ private fun MirrorPadScreen() {
                         color = Color.White
                     )
                     Text(
-                        text = "Stream & control Android on iPad Air (iOS 12+)",
+                        text = "Stream & multi-touch control on iPad Air (iOS 12+)",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8)
                     )
@@ -368,64 +386,62 @@ private fun MirrorPadScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Stream Options",
+                        text = "Audio, Touch & Display Options",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (audioPref) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                                contentDescription = null,
-                                tint = if (audioPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8)
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text("Stream Phone Audio", color = Color.White, fontWeight = FontWeight.Medium)
-                                Text(
-                                    text = if (audioPref) {
-                                        "Internal audio only (Android labels this permission 'Record audio')"
-                                    } else {
-                                        "Audio cancelled (video only, no audio permission needed)"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF94A3B8)
+                    ToggleRow(
+                        icon = if (audioPref) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                        iconTint = if (audioPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
+                        title = "Stream Phone Audio",
+                        subtitle = if (audioPref) {
+                            "Internal audio only (Android labels permission 'Record audio')"
+                        } else {
+                            "Audio cancelled (video only, no audio permission needed)"
+                        },
+                        checked = audioPref,
+                        onCheckedChange = { enabled ->
+                            if (enabled && ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                audioPref = true
+                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                            } else {
+                                audioPref = enabled
+                                if (state.isStreaming) {
+                                    context.startService(
+                                        Intent(context, MirrorStreamService::class.java).apply {
+                                            action = MirrorStreamService.ACTION_TOGGLE_AUDIO
+                                            putExtra(MirrorStreamService.EXTRA_AUDIO_ENABLED, enabled)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    )
+
+                    ToggleRow(
+                        icon = Icons.Rounded.NotificationsActive,
+                        iconTint = if (notifAudioPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
+                        title = "Capture System Notification Audio",
+                        subtitle = "Includes notification & alarm audio usages in stream",
+                        checked = notifAudioPref,
+                        onCheckedChange = { enabled ->
+                            notifAudioPref = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_NOTIFICATION_AUDIO
+                                        putExtra(MirrorStreamService.EXTRA_INCLUDE_NOTIF_AUDIO, enabled)
+                                    }
                                 )
                             }
                         }
-                        Switch(
-                            checked = audioPref,
-                            onCheckedChange = { enabled ->
-                                if (enabled && ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    audioPref = true
-                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                } else {
-                                    audioPref = enabled
-                                    if (state.isStreaming) {
-                                        context.startService(
-                                            Intent(context, MirrorStreamService::class.java).apply {
-                                                action = MirrorStreamService.ACTION_TOGGLE_AUDIO
-                                                putExtra(MirrorStreamService.EXTRA_AUDIO_ENABLED, enabled)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        )
-                    }
+                    )
 
                     if (state.isStreaming && state.audioEnabled) {
                         FilledTonalButton(
@@ -447,46 +463,81 @@ private fun MirrorPadScreen() {
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.TouchApp,
-                                contentDescription = null,
-                                tint = if (controlPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8)
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text("Allow iPad Remote Control", color = Color.White, fontWeight = FontWeight.Medium)
-                                Text(
-                                    text = if (controlPref) "Clicks & swipes on iPad control phone" else "View-only mode (touches blocked)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF94A3B8)
+                    ToggleRow(
+                        icon = Icons.Rounded.TouchApp,
+                        iconTint = if (controlPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
+                        title = "Allow iPad Remote Control",
+                        subtitle = if (controlPref) "Taps & swipes on iPad control phone" else "View-only mode (touches blocked)",
+                        checked = controlPref,
+                        onCheckedChange = { enabled ->
+                            controlPref = enabled
+                            RemoteControlAccessibilityService.isControlAllowed = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_CONTROL
+                                        putExtra(MirrorStreamService.EXTRA_CONTROL_ENABLED, enabled)
+                                    }
                                 )
                             }
                         }
-                        Switch(
-                            checked = controlPref,
-                            onCheckedChange = { enabled ->
-                                controlPref = enabled
-                                RemoteControlAccessibilityService.isControlAllowed = enabled
+                    )
+
+                    ToggleRow(
+                        icon = Icons.Rounded.TouchApp,
+                        iconTint = if (multiTouchPref) MaterialTheme.colorScheme.secondary else Color(0xFF94A3B8),
+                        title = "Multi-Touch Gestures",
+                        subtitle = if (multiTouchPref) "Pinch-to-zoom & multi-finger input enabled" else "Single-finger touch mode",
+                        checked = multiTouchPref,
+                        onCheckedChange = { enabled ->
+                            multiTouchPref = enabled
+                            RemoteControlAccessibilityService.isMultiTouchAllowed = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_MULTI_TOUCH
+                                        putExtra(MirrorStreamService.EXTRA_MULTI_TOUCH_ENABLED, enabled)
+                                    }
+                                )
+                            }
+                        }
+                    )
+
+                    ToggleRow(
+                        icon = Icons.Rounded.AspectRatio,
+                        iconTint = if (expand43Pref) MaterialTheme.colorScheme.secondary else Color(0xFF94A3B8),
+                        title = "Expand Phone to 4:3 iPad Ratio",
+                        subtitle = if (state.canExpand43) {
+                            "Resizes display to 4:3 while mirroring and restores on stop"
+                        } else {
+                            "Unavailable without one-time ADB grant (works with Dev Mode OFF afterwards)"
+                        },
+                        checked = expand43Pref,
+                        onCheckedChange = { enabled ->
+                            if (!state.canExpand43 && enabled) {
+                                copyToClipboard(
+                                    context,
+                                    "adb shell pm grant com.mirrorpad.streamer android.permission.WRITE_SECURE_SETTINGS"
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "Copied one-time ADB grant command to clipboard",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                expand43Pref = false
+                            } else {
+                                expand43Pref = enabled
                                 if (state.isStreaming) {
                                     context.startService(
                                         Intent(context, MirrorStreamService::class.java).apply {
-                                            action = MirrorStreamService.ACTION_SET_CONTROL
-                                            putExtra(MirrorStreamService.EXTRA_CONTROL_ENABLED, enabled)
+                                            action = MirrorStreamService.ACTION_SET_EXPAND_43
+                                            putExtra(MirrorStreamService.EXTRA_EXPAND_43, enabled)
                                         }
                                     )
                                 }
                             }
-                        )
-                    }
+                        }
+                    )
 
                     Text(
                         text = "Stream Resolution (iPad Air A7)",
@@ -511,6 +562,102 @@ private fun MirrorPadScreen() {
                                 label = { Text(label) }
                             )
                         }
+                    }
+                }
+            }
+
+            // Notification Relay Card (No Developer Mode needed!)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (state.notificationAccessReady) Icons.Rounded.CheckCircle else Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            tint = if (state.notificationAccessReady) Color(0xFF34D399) else Color(0xFF38BDF8)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (state.notificationAccessReady) {
+                                "Notification Relay: Active"
+                            } else {
+                                "Notification Sound & Banner Relay"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                    Text(
+                        text = "Works without Developer Mode. Even when Android 15 hides/mutes notifications during screen sharing, MirrorPad plays a media chime and shows a banner on your iPad.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF94A3B8)
+                    )
+
+                    ToggleRow(
+                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                        iconTint = if (relaySoundPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
+                        title = "Relay Notification Sound",
+                        subtitle = "Plays notification chime via media channel",
+                        checked = relaySoundPref,
+                        onCheckedChange = { enabled ->
+                            relaySoundPref = enabled
+                            MirrorNotificationListenerService.relayNotificationSound = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_NOTIFY_RELAY
+                                        putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_SOUND, enabled)
+                                        putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_BANNER, relayBannerPref)
+                                    }
+                                )
+                            }
+                        }
+                    )
+
+                    ToggleRow(
+                        icon = Icons.Rounded.NotificationsActive,
+                        iconTint = if (relayBannerPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
+                        title = "Show Notification Banner on iPad",
+                        subtitle = "Displays brief toast on iPad when notifications arrive",
+                        checked = relayBannerPref,
+                        onCheckedChange = { enabled ->
+                            relayBannerPref = enabled
+                            MirrorNotificationListenerService.relayNotificationBanner = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_NOTIFY_RELAY
+                                        putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_SOUND, relaySoundPref)
+                                        putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_BANNER, enabled)
+                                    }
+                                )
+                            }
+                        }
+                    )
+
+                    FilledTonalButton(
+                        onClick = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            } catch (_: Exception) {
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            if (state.notificationAccessReady) {
+                                "Manage Notification Access"
+                            } else {
+                                "Enable Notification Access (No Dev Mode)"
+                            }
+                        )
                     }
                 }
             }
@@ -544,9 +691,9 @@ private fun MirrorPadScreen() {
                     }
                     Text(
                         text = if (state.accessibilityConnected) {
-                            "Your iPad can tap, drag, scroll, and use Back/Home/Apps."
+                            "Your iPad can tap, multi-touch, drag, scroll, and use Back/Home/Apps."
                         } else {
-                            "Enable 'MirrorPad Remote Touch Control' in Accessibility Settings so iPad taps control your phone. On Android 13–15 sideloaded installs, open App Info → ⋮ → Allow restricted settings first if greyed out."
+                            "Enable 'MirrorPad Remote Touch Control' in Accessibility Settings so iPad taps control your phone."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8)
@@ -579,6 +726,44 @@ private fun MirrorPadScreen() {
 
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    icon: ImageVector,
+    iconTint: Color,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint
+            )
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text(title, color = Color.White, fontWeight = FontWeight.Medium)
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8)
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -660,6 +845,6 @@ private fun EndpointRow(endpoint: LocalEndpoint, onCopy: (String) -> Unit) {
 
 private fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("MirrorPad IP", text))
+    cm.setPrimaryClip(ClipData.newPlainText("MirrorPad", text))
     Toast.makeText(context, "Copied $text", Toast.LENGTH_SHORT).show()
 }
