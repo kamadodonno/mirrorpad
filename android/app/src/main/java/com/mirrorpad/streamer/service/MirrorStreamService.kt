@@ -224,6 +224,8 @@ class MirrorStreamService : Service() {
             onClientConnected = { session ->
                 sendInitialConfigToClient(session)
                 mainHandler.post { selectActiveCaptureMode() }
+                mainHandler.postDelayed({ h264Encoder?.requestKeyFrame() }, 250L)
+                mainHandler.postDelayed({ h264Encoder?.requestKeyFrame() }, 800L)
             },
             onClientCountChanged = { count ->
                 updateState { copy(nativeClientCount = count) }

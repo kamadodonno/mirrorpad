@@ -72,6 +72,15 @@ final class StreamViewController: UIViewController {
         view.backgroundColor = UIColor.black
 
         videoView.translatesAutoresizingMaskIntoConstraints = false
+        videoView.onFrameRendered = { [weak self] count in
+            if count == 1 || count % 60 == 0 {
+                self?.statusOverlay.isHidden = true
+            }
+        }
+        videoView.onDecoderError = { [weak self] msg in
+            self?.statusOverlay.isHidden = false
+            self?.statusOverlay.text = "Decoder: \(msg)"
+        }
         view.addSubview(videoView)
 
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -267,7 +276,7 @@ final class StreamViewController: UIViewController {
             return
         }
         let loc = touch.location(in: videoView)
-        guard let norm = videoView.normalizedPoint(for: loc) else { return }
+        let norm = videoView.normalizedPoint(for: loc)
         hasActiveTouch = true
         connection.sendTouch(action: .down, xNorm: Float(norm.x), yNorm: Float(norm.y))
     }
@@ -275,7 +284,7 @@ final class StreamViewController: UIViewController {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard hasActiveTouch, localControlEnabled, serverControlEnabled, let touch = touches.first else { return }
         let loc = touch.location(in: videoView)
-        guard let norm = videoView.normalizedPoint(for: loc) else { return }
+        let norm = videoView.normalizedPoint(for: loc)
         connection.sendTouch(action: .move, xNorm: Float(norm.x), yNorm: Float(norm.y))
     }
 
@@ -283,11 +292,8 @@ final class StreamViewController: UIViewController {
         guard hasActiveTouch, let touch = touches.first else { return }
         hasActiveTouch = false
         let loc = touch.location(in: videoView)
-        if let norm = videoView.normalizedPoint(for: loc) {
-            connection.sendTouch(action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
-        } else {
-            connection.sendTouch(action: .cancel, xNorm: 0.5, yNorm: 0.5)
-        }
+        let norm = videoView.normalizedPoint(for: loc)
+        connection.sendTouch(action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -325,17 +331,12 @@ extension StreamViewController: MirrorConnectionDelegate {
 
     func mirrorConnectionDidReceiveVideoConfig(width: Int, height: Int, rotation: Int, sps: Data, pps: Data) {
         DispatchQueue.main.async {
-            self.statusOverlay.isHidden = true
+            self.statusOverlay.text = "Decoding \(width)×\(height)..."
         }
         videoView.updateConfig(width: width, height: height, sps: sps, pps: pps)
     }
 
     func mirrorConnectionDidReceiveVideoFrame(annexB: Data, isKeyFrame: Bool, timestampUs: Int64) {
-        DispatchQueue.main.async {
-            if !self.statusOverlay.isHidden {
-                self.statusOverlay.isHidden = true
-            }
-        }
         videoView.enqueueAnnexBFrame(annexB, timestampUs: timestampUs)
     }
 
@@ -358,6 +359,10 @@ extension StreamViewController: MirrorConnectionDelegate {
             self.serverControlEnabled = controlEnabled
             self.audioPlayer.setMuted(!audioEnabled)
             self.refreshControlButtons()
+            if !accessibilityReady && controlEnabled {
+                self.statusOverlay.isHidden = false
+                self.statusOverlay.text = "Enable Accessibility on Android for Touch"
+            }
         }
     }
 }

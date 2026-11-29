@@ -12,6 +12,9 @@ final class H264VideoDecoderView: UIView {
         return layer as! AVSampleBufferDisplayLayer
     }
 
+    var onFrameRendered: ((Int) -> Void)?
+    var onDecoderError: ((String) -> Void)?
+
     private(set) var videoSize: CGSize = CGSize(width: 9, height: 16)
     var isAspectFill: Bool = false {
         didSet {
@@ -23,6 +26,8 @@ final class H264VideoDecoderView: UIView {
     private let decodeQueue = DispatchQueue(label: "com.mirrorpad.h264")
     private var spsData: Data?
     private var ppsData: Data?
+    private var baseTimestampUs: Int64?
+    private var frameCount: Int = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -39,6 +44,21 @@ final class H264VideoDecoderView: UIView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
         isMultipleTouchEnabled = false
+        setupTimebase()
+    }
+
+    private func setupTimebase() {
+        var timebase: CMTimebase?
+        let status = CMTimebaseCreateWithMasterClock(
+            allocator: kCFAllocatorDefault,
+            masterClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
+        if status == noErr, let tb = timebase {
+            CMTimebaseSetTime(tb, time: CMTime.zero)
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
     }
 
     func updateConfig(width: Int, height: Int, sps: Data, pps: Data) {
@@ -77,9 +97,11 @@ final class H264VideoDecoderView: UIView {
             }
 
             if let sps = inlineSps, let pps = inlinePps {
-                self.spsData = sps
-                self.ppsData = pps
-                self.rebuildFormatDescription(sps: sps, pps: pps)
+                if self.spsData != sps || self.ppsData != pps || self.formatDescription == nil {
+                    self.spsData = sps
+                    self.ppsData = pps
+                    self.rebuildFormatDescription(sps: sps, pps: pps)
+                }
             }
 
             guard !videoNalus.isEmpty, let formatDesc = self.formatDescription else { return }
@@ -93,23 +115,31 @@ final class H264VideoDecoderView: UIView {
                 avccData.append(nalu)
             }
 
-            self.submitAvccSample(avccData, formatDescription: formatDesc, timestampUs: timestampUs)
+            if self.baseTimestampUs == nil {
+                self.baseTimestampUs = timestampUs
+            }
+            let relativeUs = max(0, timestampUs - (self.baseTimestampUs ?? timestampUs))
+            self.submitAvccSample(avccData, formatDescription: formatDesc, timestampUs: relativeUs)
         }
     }
 
     func flush() {
         decodeQueue.async { [weak self] in
+            self?.baseTimestampUs = nil
+            self?.frameCount = 0
             DispatchQueue.main.async {
                 self?.displayLayer.flushAndRemoveImage()
             }
         }
     }
 
-    func normalizedPoint(for viewPoint: CGPoint) -> CGPoint? {
+    func normalizedPoint(for viewPoint: CGPoint) -> CGPoint {
         let rect = activeVideoRect()
-        guard rect.width > 1 && rect.height > 1 else { return nil }
-        if !isAspectFill && !rect.contains(viewPoint) {
-            return nil
+        guard rect.width > 1 && rect.height > 1 else {
+            return CGPoint(
+                x: min(max(viewPoint.x / max(1, bounds.width), 0), 1),
+                y: min(max(viewPoint.y / max(1, bounds.height), 0), 1)
+            )
         }
         let nx = min(max((viewPoint.x - rect.minX) / rect.width, 0.0), 1.0)
         let ny = min(max((viewPoint.y - rect.minY) / rect.height, 0.0), 1.0)
@@ -160,6 +190,10 @@ final class H264VideoDecoderView: UIView {
         }
         if status == noErr, let desc = newDesc {
             self.formatDescription = desc
+        } else {
+            DispatchQueue.main.async {
+                self.onDecoderError?("FormatDesc error: \(status)")
+            }
         }
     }
 
@@ -220,12 +254,20 @@ final class H264VideoDecoderView: UIView {
             )
         }
 
-        let layer = self.displayLayer
-        if layer.status == .failed {
-            layer.flush()
-        }
-        if layer.isReadyForMoreMediaData {
-            layer.enqueue(sb)
+        frameCount += 1
+        let currentCount = frameCount
+
+        DispatchQueue.main.async {
+            let layer = self.displayLayer
+            if layer.status == .failed {
+                let errMsg = layer.error?.localizedDescription ?? "Layer failed"
+                layer.flush()
+                self.onDecoderError?(errMsg)
+            }
+            if layer.isReadyForMoreMediaData {
+                layer.enqueue(sb)
+                self.onFrameRendered?(currentCount)
+            }
         }
     }
 

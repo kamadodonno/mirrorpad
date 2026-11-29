@@ -10,16 +10,20 @@ import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.mirrorpad.streamer.protocol.MirrorProtocol
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 class RemoteControlAccessibilityService : AccessibilityService() {
 
     companion object {
+        private const val TAG = "MirrorPadTouch"
+
         @Volatile
         var instance: RemoteControlAccessibilityService? = null
             private set
@@ -33,6 +37,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private var gestureThread: HandlerThread? = null
     private var gestureHandler: Handler? = null
 
+    private var downPoint = PointF(0f, 0f)
+    private var downTimeMs = 0L
+    private var dragging = false
     private var activeStroke: GestureDescription.StrokeDescription? = null
     private var gestureInFlight = false
     private var fingerDown = false
@@ -46,6 +53,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         instance = this
         gestureThread = HandlerThread("MirrorPadGesture").apply { start() }
         gestureHandler = Handler(gestureThread!!.looper)
+        Log.d(TAG, "Accessibility service connected")
     }
 
     override fun onDestroy() {
@@ -59,7 +67,6 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Not needed; we only use gesture dispatch and global actions.
     }
 
     override fun onInterrupt() {
@@ -76,38 +83,59 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 MirrorProtocol.TOUCH_DOWN -> {
                     resetGestureState()
                     fingerDown = true
-                    releasePending = false
+                    dragging = false
+                    downPoint = pt
+                    downTimeMs = System.currentTimeMillis()
                     lastDispatchedPoint = pt
                     latestPoint = pt
                     pendingMoves.clear()
-                    dispatchInitialStroke(pt)
                 }
 
                 MirrorProtocol.TOUCH_MOVE -> {
                     if (!fingerDown) return@post
                     latestPoint = pt
-                    pendingMoves.add(pt)
-                    if (!gestureInFlight) {
-                        dispatchNextContinuation()
+                    if (!dragging) {
+                        val dist = hypot((pt.x - downPoint.x).toDouble(), (pt.y - downPoint.y).toDouble())
+                        if (dist >= 14.0) {
+                            dragging = true
+                            pendingMoves.add(pt)
+                            dispatchInitialDragStroke()
+                        }
+                    } else {
+                        pendingMoves.add(pt)
+                        if (!gestureInFlight) {
+                            dispatchNextDragContinuation()
+                        }
                     }
                 }
 
                 MirrorProtocol.TOUCH_UP -> {
                     if (!fingerDown) return@post
                     latestPoint = pt
-                    pendingMoves.add(pt)
                     fingerDown = false
-                    releasePending = true
-                    if (!gestureInFlight) {
-                        dispatchNextContinuation()
+                    val heldMs = System.currentTimeMillis() - downTimeMs
+
+                    if (!dragging) {
+                        val tapDuration = if (heldMs >= 420L) 550L else 40L
+                        dispatchSingleTap(pt, tapDuration)
+                    } else {
+                        pendingMoves.add(pt)
+                        releasePending = true
+                        if (!gestureInFlight) {
+                            dispatchNextDragContinuation()
+                        }
                     }
                 }
 
                 MirrorProtocol.TOUCH_CANCEL -> {
                     fingerDown = false
-                    releasePending = true
-                    if (!gestureInFlight) {
-                        dispatchNextContinuation()
+                    if (dragging) {
+                        releasePending = true
+                        if (!gestureInFlight) {
+                            dispatchNextDragContinuation()
+                        }
+                    } else {
+                        resetGestureState()
                     }
                 }
             }
@@ -116,6 +144,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     fun performNavAction(action: Int) {
         if (!isControlAllowed) return
+        Log.d(TAG, "performNavAction: $action")
         when (action) {
             MirrorProtocol.NAV_BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
             MirrorProtocol.NAV_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
@@ -136,12 +165,28 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun dispatchInitialStroke(start: PointF) {
+    private fun dispatchSingleTap(pt: PointF, durationMs: Long) {
         val path = Path().apply {
-            moveTo(start.x, start.y)
-            lineTo(start.x, start.y)
+            moveTo(pt.x, pt.y)
+            lineTo(pt.x + 0.5f, pt.y + 0.5f)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 25L, true)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs, false)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = dispatchGesture(gesture, null, gestureHandler)
+        Log.d(TAG, "dispatchSingleTap (${pt.x}, ${pt.y}) dur=$durationMs ok=$ok")
+        resetGestureState()
+    }
+
+    private fun dispatchInitialDragStroke() {
+        val path = Path().apply {
+            moveTo(downPoint.x, downPoint.y)
+            for (p in pendingMoves) {
+                lineTo(p.x, p.y)
+            }
+            lastDispatchedPoint = pendingMoves.lastOrNull() ?: downPoint
+            pendingMoves.clear()
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 30L, true)
         activeStroke = stroke
         gestureInFlight = true
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -151,10 +196,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchNextContinuation() {
+    private fun dispatchNextDragContinuation() {
         val prev = activeStroke
         if (prev == null) {
             resetGestureState()
+            return
+        }
+
+        if (pendingMoves.isEmpty() && !releasePending) {
+            // Nothing new to draw yet; wait for next MOVE or UP.
             return
         }
 
@@ -173,7 +223,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         }
 
         val shouldContinue = fingerDown && !releasePending
-        val duration = if (shouldContinue) 32L else 18L
+        val duration = if (shouldContinue) 28L else 20L
         val nextStroke = prev.continueStroke(path, 0L, duration, shouldContinue)
         activeStroke = if (shouldContinue) nextStroke else null
         if (!shouldContinue) {
@@ -190,9 +240,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private val gestureCallback = object : GestureResultCallback() {
         override fun onCompleted(gestureDescription: GestureDescription?) {
             gestureInFlight = false
-            if (releasePending || fingerDown) {
-                dispatchNextContinuation()
-            } else {
+            if (releasePending || pendingMoves.isNotEmpty()) {
+                dispatchNextDragContinuation()
+            } else if (!fingerDown) {
                 activeStroke = null
             }
         }
@@ -206,6 +256,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         activeStroke = null
         gestureInFlight = false
         fingerDown = false
+        dragging = false
         releasePending = false
         pendingMoves.clear()
     }
