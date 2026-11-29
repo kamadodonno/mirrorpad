@@ -5,10 +5,12 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.Path
 import android.graphics.PointF
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.mirrorpad.streamer.protocol.MirrorProtocol
@@ -209,19 +211,22 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     private fun normalizedToScreen(xNorm: Float, yNorm: Float): PointF {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dmService = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val defaultDisplay = dmService.getDisplay(Display.DEFAULT_DISPLAY)
+        val dispCtx = if (defaultDisplay != null) createDisplayContext(defaultDisplay) else this
+        val wm = dispCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val width: Float
         val height: Float
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             width = bounds.width().toFloat()
             height = bounds.height().toFloat()
         } else {
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            width = dm.widthPixels.toFloat()
-            height = dm.heightPixels.toFloat()
+            defaultDisplay?.getRealMetrics(dm)
+            width = (if (dm.widthPixels > 0) dm.widthPixels else 1080).toFloat()
+            height = (if (dm.heightPixels > 0) dm.heightPixels else 1920).toFloat()
         }
         val x = min(max(xNorm, 0f), 1f) * max(1f, width - 1f)
         val y = min(max(yNorm, 0f), 1f) * max(1f, height - 1f)

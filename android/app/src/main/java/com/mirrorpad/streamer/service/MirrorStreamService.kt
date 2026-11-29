@@ -153,7 +153,7 @@ class MirrorStreamService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startForegroundWithAppropriateType(desiredAudio)
+                startForegroundWithAppropriateType()
                 startStreaming(resultCode, data)
             }
 
@@ -193,20 +193,14 @@ class MirrorStreamService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startForegroundWithAppropriateType(withAudio: Boolean) {
+    private fun startForegroundWithAppropriateType() {
         val notification = buildNotification("Waiting for iPad connection...")
-        val hasMicPerm = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && withAudio && hasMicPerm) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(NOTIFICATION_ID, notification, type)
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -491,7 +485,6 @@ class MirrorStreamService : Service() {
                 broadcastServerStatus()
                 return
             }
-            startForegroundWithAppropriateType(true)
             val started = startAudioInternal()
             desiredAudio = started
         } else {
@@ -621,26 +614,28 @@ class MirrorStreamService : Service() {
     private data class TargetMetrics(val w: Int, val h: Int, val rotation: Int, val dpi: Int)
 
     private fun computeTargetMetrics(): TargetMetrics {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dmService = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val defaultDisplay = dmService.getDisplay(Display.DEFAULT_DISPLAY)
+        val dispContext = if (defaultDisplay != null) createDisplayContext(defaultDisplay) else this
+        val wm = dispContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
         val rawW: Int
         val rawH: Int
         val dpi: Int
-        val rotation: Int
+        val rotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             rawW = bounds.width()
             rawH = bounds.height()
-            dpi = resources.configuration.densityDpi
-            rotation = display?.rotation ?: 0
+            dpi = dispContext.resources.configuration.densityDpi
         } else {
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            rawW = dm.widthPixels
-            rawH = dm.heightPixels
-            dpi = dm.densityDpi
-            @Suppress("DEPRECATION")
-            rotation = wm.defaultDisplay.rotation
+            defaultDisplay?.getRealMetrics(dm)
+            rawW = if (dm.widthPixels > 0) dm.widthPixels else 1080
+            rawH = if (dm.heightPixels > 0) dm.heightPixels else 1920
+            dpi = if (dm.densityDpi > 0) dm.densityDpi else 320
         }
 
         val longEdge = maxOf(rawW, rawH).toFloat()

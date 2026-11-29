@@ -392,7 +392,11 @@ private fun MirrorPadScreen() {
                             Column {
                                 Text("Stream Phone Audio", color = Color.White, fontWeight = FontWeight.Medium)
                                 Text(
-                                    text = if (audioPref) "Internal audio sent to iPad" else "Audio cancelled (video only)",
+                                    text = if (audioPref) {
+                                        "Internal audio only (Android labels this permission 'Record audio')"
+                                    } else {
+                                        "Audio cancelled (video only, no audio permission needed)"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF94A3B8)
                                 )
