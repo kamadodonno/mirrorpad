@@ -25,7 +25,8 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
   build-ios:
-    runs-on: macos-14
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
@@ -36,22 +37,28 @@ jobs:
       - name: Build Unsigned iOS 12.0+ App (arm64)
         working-directory: ios
         run: |
-          xcodebuild -project MirrorPad.xcodeproj \
+          echo "Active Xcode: $(xcode-select -p)"
+          mkdir -p build/Payload
+          xcodebuild clean build \
+            -project MirrorPad.xcodeproj \
             -scheme MirrorPad \
             -configuration Release \
-            -sdk iphoneos \
-            -arch arm64 \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
             IPHONEOS_DEPLOYMENT_TARGET=12.0 \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            CONFIGURATION_BUILD_DIR="$PWD/build" \
-            build
-      - name: Package Unsigned IPA for Sideloadly / AltStore
-        working-directory: ios/build
-        run: |
-          mkdir -p Payload
-          cp -r MirrorPad.app Payload/
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+          APP_PATH=$(find build/DerivedData -name "MirrorPad.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            APP_PATH=$(find build/DerivedData -name "*.app" -type d | head -n 1)
+          fi
+          echo "Found app at: $APP_PATH"
+          cp -r "$APP_PATH" build/Payload/
+          cd build
           zip -r MirrorPad-iOS12.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
