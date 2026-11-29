@@ -44,21 +44,6 @@ final class H264VideoDecoderView: UIView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
         isMultipleTouchEnabled = false
-        setupTimebase()
-    }
-
-    private func setupTimebase() {
-        var timebase: CMTimebase?
-        let status = CMTimebaseCreateWithMasterClock(
-            allocator: kCFAllocatorDefault,
-            masterClock: CMClockGetHostTimeClock(),
-            timebaseOut: &timebase
-        )
-        if status == noErr, let tb = timebase {
-            CMTimebaseSetTime(tb, time: CMTime.zero)
-            CMTimebaseSetRate(tb, rate: 1.0)
-            displayLayer.controlTimebase = tb
-        }
     }
 
     func updateConfig(width: Int, height: Int, sps: Data, pps: Data) {
@@ -108,10 +93,11 @@ final class H264VideoDecoderView: UIView {
 
             var avccData = Data()
             for nalu in videoNalus {
-                var lenBE = UInt32(nalu.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { ptr in
-                    avccData.append(contentsOf: ptr)
-                }
+                let naluLen = UInt32(nalu.count)
+                avccData.append(UInt8((naluLen >> 24) & 0xFF))
+                avccData.append(UInt8((naluLen >> 16) & 0xFF))
+                avccData.append(UInt8((naluLen >> 8) & 0xFF))
+                avccData.append(UInt8(naluLen & 0xFF))
                 avccData.append(nalu)
             }
 
@@ -208,7 +194,7 @@ final class H264VideoDecoderView: UIView {
             customBlockSource: nil,
             offsetToData: 0,
             dataLength: totalLen,
-            flags: 0,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBuffer
         )
         guard createStatus == kCMBlockBufferNoErr, let bb = blockBuffer else { return }
@@ -245,8 +231,10 @@ final class H264VideoDecoderView: UIView {
         )
         guard sbStatus == noErr, let sb = sampleBuffer else { return }
 
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0) {
+            let dict = Unmanaged<CFMutableDictionary>.fromOpaque(rawDict).takeUnretainedValue()
             CFDictionarySetValue(
                 dict,
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),

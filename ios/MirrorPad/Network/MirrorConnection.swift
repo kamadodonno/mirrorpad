@@ -151,6 +151,9 @@ final class MirrorConnection {
 
             let payload = rxBuffer.subdata(in: (s + MirrorProtocol.headerSize)..<(s + totalSize))
             rxBuffer.removeFirst(totalSize)
+            if rxBuffer.isEmpty {
+                rxBuffer = Data()
+            }
             dispatchPacket(type: type, flags: flags, timestampUs: timestamp, payload: payload)
         }
     }
