@@ -1,0 +1,19 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# iOS / Xcode
+ios/build/
+ios/MirrorPad.xcodeproj/
+ios/*.xcworkspace/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# OS / Misc
+.DS_Store
+Thumbs.db
