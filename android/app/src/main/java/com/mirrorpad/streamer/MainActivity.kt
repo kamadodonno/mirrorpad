@@ -613,7 +613,7 @@ private fun MirrorPadScreen() {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf(30 to "30 fps", 60 to "60 fps Smooth").forEach { (fps, label) ->
+                        listOf(30 to "30 fps", 60 to "60 fps", 120 to "120 fps").forEach { (fps, label) ->
                             FilterChip(
                                 selected = fpsPref == fps,
                                 modifier = Modifier.weight(1f),

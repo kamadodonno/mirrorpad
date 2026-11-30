@@ -9,6 +9,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SafariWebServer(
@@ -24,6 +25,10 @@ class SafariWebServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val clients = CopyOnWriteArrayList<WebSocketClient>()
+    private val mjpegClients = CopyOnWriteArrayList<MjpegClient>()
+
+    @Volatile
+    private var latestJpeg: ByteArray? = null
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -55,14 +60,25 @@ class SafariWebServer(
         serverSocket = null
         clients.forEach { it.close() }
         clients.clear()
+        mjpegClients.forEach { it.close() }
+        mjpegClients.clear()
+        latestJpeg = null
         onClientCountChanged(0)
         acceptThread?.interrupt()
         acceptThread = null
     }
 
-    fun hasClients(): Boolean = clients.isNotEmpty()
+    fun hasClients(): Boolean = clients.isNotEmpty() || mjpegClients.isNotEmpty()
+
+    private fun notifyClientCount() {
+        onClientCountChanged(clients.size + mjpegClients.size)
+    }
 
     fun broadcastJpeg(jpegBytes: ByteArray) {
+        latestJpeg = jpegBytes
+        for (mc in mjpegClients) {
+            mc.enqueue(jpegBytes)
+        }
         if (clients.isEmpty()) return
         val frame = ByteArray(1 + jpegBytes.size)
         frame[0] = 0x01
@@ -131,7 +147,14 @@ class SafariWebServer(
     private fun removeClient(client: WebSocketClient) {
         if (clients.remove(client)) {
             client.close()
-            onClientCountChanged(clients.size)
+            notifyClientCount()
+        }
+    }
+
+    private fun removeMjpegClient(client: MjpegClient) {
+        if (mjpegClients.remove(client)) {
+            client.close()
+            notifyClientCount()
         }
     }
 
@@ -169,34 +192,62 @@ class SafariWebServer(
                 .firstOrNull { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
                 ?.substringAfter(":")?.trim()
 
-            if (requestLine.startsWith("GET /ws") && wsKey != null) {
-                val acceptKey = computeWebSocketAccept(wsKey)
-                val handshake = (
-                    "HTTP/1.1 101 Switching Protocols\r\n" +
-                        "Upgrade: websocket\r\n" +
-                        "Connection: Upgrade\r\n" +
-                        "Sec-WebSocket-Accept: $acceptKey\r\n\r\n"
-                    ).toByteArray(Charsets.UTF_8)
-                out.write(handshake)
-                out.flush()
+            when {
+                requestLine.startsWith("GET /ws") && wsKey != null -> {
+                    val acceptKey = computeWebSocketAccept(wsKey)
+                    val handshake = (
+                        "HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: $acceptKey\r\n\r\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    out.write(handshake)
+                    out.flush()
 
-                val wsClient = WebSocketClient(socket, out)
-                clients.add(wsClient)
-                onClientCountChanged(clients.size)
-                readWebSocketLoop(wsClient, DataInputStream(input))
-            } else {
-                val htmlBytes = WEB_HTML.toByteArray(Charsets.UTF_8)
-                val respHeader = (
-                    "HTTP/1.1 200 OK\r\n" +
-                        "Content-Type: text/html; charset=utf-8\r\n" +
-                        "Content-Length: ${htmlBytes.size}\r\n" +
-                        "Cache-Control: no-store\r\n" +
-                        "Connection: close\r\n\r\n"
-                    ).toByteArray(Charsets.UTF_8)
-                out.write(respHeader)
-                out.write(htmlBytes)
-                out.flush()
-                socket.close()
+                    val wsClient = WebSocketClient(socket, out)
+                    clients.add(wsClient)
+                    notifyClientCount()
+                    latestJpeg?.let { jpeg ->
+                        val frame = ByteArray(1 + jpeg.size)
+                        frame[0] = 0x01
+                        System.arraycopy(jpeg, 0, frame, 1, jpeg.size)
+                        wsClient.sendBinary(frame)
+                    }
+                    readWebSocketLoop(wsClient, DataInputStream(input))
+                }
+
+                requestLine.startsWith("GET /mjpeg") -> {
+                    val header = (
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: multipart/x-mixed-replace; boundary=mpframe\r\n" +
+                            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+                            "Pragma: no-cache\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    out.write(header)
+                    out.flush()
+
+                    val mc = MjpegClient(socket, out)
+                    mjpegClients.add(mc)
+                    notifyClientCount()
+                    latestJpeg?.let { mc.enqueue(it) }
+                    mc.runWriteLoop { removeMjpegClient(mc) }
+                }
+
+                else -> {
+                    val htmlBytes = WEB_HTML.toByteArray(Charsets.UTF_8)
+                    val respHeader = (
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/html; charset=utf-8\r\n" +
+                            "Content-Length: ${htmlBytes.size}\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    out.write(respHeader)
+                    out.write(htmlBytes)
+                    out.flush()
+                    socket.close()
+                }
             }
         } catch (_: Exception) {
             try {
@@ -265,6 +316,50 @@ class SafariWebServer(
         val concat = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         val sha1 = MessageDigest.getInstance("SHA-1").digest(concat.toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(sha1, Base64.NO_WRAP)
+    }
+
+    private class MjpegClient(
+        private val socket: Socket,
+        private val out: OutputStream
+    ) {
+        private val alive = AtomicBoolean(true)
+        private val queue = LinkedBlockingQueue<ByteArray>(3)
+
+        fun enqueue(jpeg: ByteArray) {
+            if (!alive.get()) return
+            if (queue.remainingCapacity() == 0) {
+                queue.poll()
+            }
+            queue.offer(jpeg)
+        }
+
+        fun runWriteLoop(onClosed: () -> Unit) {
+            try {
+                while (alive.get() && !Thread.currentThread().isInterrupted) {
+                    val jpeg = queue.take()
+                    val partHeader = (
+                        "--mpframe\r\n" +
+                            "Content-Type: image/jpeg\r\n" +
+                            "Content-Length: ${jpeg.size}\r\n\r\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    out.write(partHeader)
+                    out.write(jpeg)
+                    out.write("\r\n".toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            } finally {
+                onClosed()
+            }
+        }
+
+        fun close() {
+            alive.set(false)
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private class WebSocketClient(
@@ -340,114 +435,150 @@ class SafariWebServer(
               <style>
                 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
                 html, body { margin:0; padding:0; width:100%; height:100%; background:#000; color:#fff; overflow:hidden; font-family:-apple-system,sans-serif; }
-                #stage { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:#000; }
-                .rail { position:absolute; top:0; bottom:0; width:96px; display:flex; flex-direction:column; padding:10px 6px; gap:6px; z-index:10; pointer-events:none; }
-                .rail.left { left:0; align-items:stretch; }
-                .rail.right { right:0; align-items:stretch; }
-                .rail .group { display:flex; flex-direction:column; gap:6px; pointer-events:auto; width:100%; }
-                .rail .spacer { flex:1; }
+                #stage { position:relative; width:100%; height:100%; background:#000; overflow:hidden; }
                 #videoWrap { position:absolute; top:0; bottom:0; left:96px; right:96px; display:flex; align-items:center; justify-content:center; overflow:hidden; touch-action:none; }
                 #screen { max-width:100%; max-height:100%; width:100%; height:100%; object-fit:contain; display:block; -webkit-user-select:none; user-select:none; touch-action:none; }
                 #screen.fill { object-fit:cover; }
-                .btn { background:rgba(20,28,44,0.9); color:#fff; border:1px solid rgba(255,255,255,0.16); border-radius:10px; padding:7px 6px; font-size:11px; font-weight:600; text-align:center; cursor:pointer; }
-                .btn.on { background:#0284c7; border-color:rgba(56,189,248,0.6); }
+                .hudItem { position:absolute; z-index:20; display:flex; align-items:center; justify-content:center; cursor:pointer; -webkit-user-select:none; user-select:none; }
+                .btn { background:rgba(20,28,44,0.92); color:#fff; border:1px solid rgba(255,255,255,0.18); border-radius:10px; font-size:11px; font-weight:600; text-align:center; padding:2px 6px; }
+                .btn.on { background:#0284c7; border-color:rgba(56,189,248,0.65); }
                 .btn.warn { background:#b91c1c; }
-                .navBtn { background:rgba(22,34,54,0.95); color:#fff; border:1px solid rgba(56,189,248,0.45); border-radius:14px; font-size:22px; font-weight:700; display:flex; align-items:center; justify-content:center; cursor:pointer; height:52px; }
+                .navBtn { background:rgba(22,34,54,0.95); color:#fff; border:1.5px solid rgba(56,189,248,0.55); border-radius:14px; font-weight:700; }
                 .hidden { display:none !important; }
-                #banner { position:fixed; top:12px; left:50%; -webkit-transform:translateX(-50%); transform:translateX(-50%); max-width:80%; background:rgba(15,23,42,0.95); border:1px solid rgba(56,189,248,0.55); border-radius:14px; padding:8px 14px; font-size:13px; z-index:30; }
-                #settingsModal { position:fixed; inset:0; background:rgba(0,0,0,0.82); z-index:40; display:flex; align-items:center; justify-content:center; padding:16px; }
-                #settingsCard { width:100%; max-width:440px; max-height:90vh; overflow-y:auto; background:#0f172a; border:1px solid rgba(255,255,255,0.16); border-radius:16px; padding:16px; }
+                #banner { position:fixed; top:12px; left:50%; -webkit-transform:translateX(-50%); transform:translateX(-50%); max-width:80%; background:rgba(15,23,42,0.95); border:1px solid rgba(56,189,248,0.55); border-radius:14px; padding:8px 14px; font-size:13px; z-index:35; }
+                #settingsModal { position:fixed; top:0; right:0; bottom:0; left:0; background:rgba(0,0,0,0.85); z-index:40; display:flex; align-items:center; justify-content:center; padding:14px; }
+                #settingsCard { width:100%; max-width:460px; max-height:92vh; overflow-y:auto; background:#0f172a; border:1px solid rgba(255,255,255,0.18); border-radius:16px; padding:14px; }
                 .srow { display:flex; justify-content:space-between; align-items:center; padding:6px 0; font-size:13px; border-bottom:1px solid rgba(255,255,255,0.06); }
-                select, input[type=range] { accent-color:#38bdf8; }
+                #hudEditor { position:fixed; top:0; right:0; bottom:0; left:0; background:#050811; z-index:50; }
+                #editorScreenBox { position:absolute; border:2px dashed rgba(56,189,248,0.6); background:rgba(15,23,42,0.45); display:flex; align-items:center; justify-content:center; color:#64748b; font-size:13px; pointer-events:none; }
+                #editorBar { position:fixed; top:10px; left:50%; -webkit-transform:translateX(-50%); transform:translateX(-50%); background:rgba(15,23,42,0.95); border:1px solid rgba(255,255,255,0.2); border-radius:14px; padding:8px 12px; z-index:55; display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width:95%; }
+                .dragSel { outline:2px solid #38bdf8; box-shadow:0 0 12px rgba(56,189,248,0.6); }
               </style>
             </head>
             <body>
               <div id="stage">
-                <div id="leftRail" class="rail left"></div>
                 <div id="videoWrap">
-                  <img id="screen" alt="Connecting to MirrorPad..." />
+                  <img id="screen" src="/mjpeg" alt="Connecting to MirrorPad..." />
                 </div>
-                <div id="rightRail" class="rail right"></div>
               </div>
               <div id="banner" class="hidden"></div>
+
               <div id="settingsModal" class="hidden">
                 <div id="settingsCard">
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                     <strong style="font-size:16px;">Customize Web Controls</strong>
                     <button id="closeSettings" class="btn on" style="padding:6px 12px;">Done</button>
                   </div>
                   <div id="profileLabel" style="font-size:12px;color:#38bdf8;margin-bottom:8px;"></div>
-                  <div class="srow"><span>Button Size (<span id="btnSizeVal"></span>px)</span><input id="btnSize" type="range" min="22" max="54"></div>
-                  <div class="srow"><span>Nav Icon Size (<span id="navSizeVal"></span>px)</span><input id="navSize" type="range" min="40" max="88"></div>
+                  <button id="openDragEditor" class="btn on" style="width:100%;padding:9px;margin-bottom:10px;">Visual Drag & Drop Layout Editor (BGMI Style)</button>
+                  <div class="srow"><span>Control Height (<span id="btnHVal"></span>px)</span><input id="btnH" type="range" min="22" max="56"></div>
+                  <div class="srow"><span>Control Width (<span id="btnWVal"></span>px)</span><input id="btnW" type="range" min="72" max="170"></div>
+                  <div class="srow"><span>Nav Icon Size (<span id="navSizeVal"></span>px)</span><input id="navSize" type="range" min="40" max="90"></div>
                   <div class="srow"><span>Touch Sensitivity (<span id="sensVal"></span>x)</span><input id="sensRange" type="range" min="0.5" max="2.0" step="0.1"></div>
                   <div class="srow"><span>Controls Side</span><select id="ctrlSide"><option value="left">Left</option><option value="right">Right</option></select></div>
-                  <div class="srow"><span>Controls Position</span><select id="ctrlPos"><option value="top">Top</option><option value="center">Middle</option><option value="bottom">Bottom</option></select></div>
+                  <div class="srow"><span>Controls Vertical</span><select id="ctrlPos"><option value="top">Top</option><option value="center">Middle</option><option value="bottom">Bottom</option></select></div>
                   <div class="srow"><span>Nav (◀ ● ▢) Side</span><select id="navSide"><option value="right">Right</option><option value="left">Left</option></select></div>
-                  <div class="srow"><span>Nav Position</span><select id="navPos"><option value="bottom">Bottom</option><option value="center">Middle</option><option value="top">Top</option></select></div>
-                  <div style="margin-top:10px;font-size:12px;color:#94a3b8;">Visible Control Buttons (◀ ● ▢ always stay visible)</div>
+                  <div class="srow"><span>Nav Vertical</span><select id="navPos"><option value="bottom">Bottom</option><option value="center">Middle</option><option value="top">Top</option></select></div>
+                  <div style="margin-top:10px;font-size:12px;color:#94a3b8;">Visible Buttons (◀ ● ▢ always stay visible)</div>
                   <div id="visChecks"></div>
+                  <div style="margin-top:10px;font-size:12px;color:#94a3b8;">Copy This Layout To Selected Modes:</div>
+                  <div id="copyTargets"></div>
+                  <button id="copySelectedBtn" class="btn on" style="width:100%;padding:8px;margin-top:6px;">Copy to Checked Modes</button>
+                </div>
+              </div>
+
+              <div id="hudEditor" class="hidden">
+                <div id="editorScreenBox">PHONE SCREEN AREA</div>
+                <div id="editorItems"></div>
+                <div id="editorBar">
+                  <span id="selName" style="font-size:12px;color:#38bdf8;">Tap a button to drag or resize</span>
+                  <label style="font-size:11px;">W <input id="selW" type="range" min="40" max="190" style="width:70px;"></label>
+                  <label style="font-size:11px;">H <input id="selH" type="range" min="22" max="96" style="width:70px;"></label>
+                  <button id="selVisBtn" class="btn">Show/Hide</button>
+                  <button id="resetAutoBtn" class="btn">Auto-Side</button>
+                  <button id="closeEditor" class="btn on">Save</button>
                 </div>
               </div>
 
               <script>
                 (function() {
+                  var stage = document.getElementById('stage');
                   var screenEl = document.getElementById('screen');
                   var videoWrap = document.getElementById('videoWrap');
-                  var leftRail = document.getElementById('leftRail');
-                  var rightRail = document.getElementById('rightRail');
                   var bannerEl = document.getElementById('banner');
                   var settingsModal = document.getElementById('settingsModal');
+                  var hudEditor = document.getElementById('hudEditor');
+                  var editorItems = document.getElementById('editorItems');
+                  var editorScreenBox = document.getElementById('editorScreenBox');
 
                   var state = {
-                    control: true, multiTouch: true, audio: true, keepAwake: false,
-                    banners: true, expand43: false, canExpand43: false, fitFill: 'fit',
-                    hideCtrls: false
+                    control:true, multiTouch:true, audio:true, keepAwake:false,
+                    banners:true, expand43:false, canExpand43:false, fitFill:'fit', hideCtrls:false
                   };
 
                   var optKeys = [
-                    ['control', 'Control'], ['multi', 'Multi-Touch'], ['audio', 'Audio'],
-                    ['awake', 'Keep Awake'], ['rotate', 'Rotate'], ['banners', 'Banners'],
-                    ['notify', 'Notify Shade'], ['vol', 'Vol +/-'], ['expand43', '4:3 Expand'],
-                    ['fit', 'Fit / Fill'], ['fullscreen', 'Full Screen'], ['settings', 'Customize'],
-                    ['hide', 'Hide Controls']
+                    ['control','Ctrl'], ['multi','Multi'], ['audio','Audio'], ['awake','Awake'],
+                    ['rotate','Rotate'], ['banners','Banners'], ['notify','Notify'], ['volDown','V−'],
+                    ['volUp','V+'], ['expand43','4:3'], ['fit','Fit/Fill'], ['fullscreen','Full'],
+                    ['settings','Setup'], ['hide','Hide']
                   ];
+                  var navKeys = [['navApps','▢',2], ['navHome','●',1], ['navBack','◀',0]];
+                  var allModes = ['port_fit','port_fill','land_fit','land_fill'];
+
+                  function computeDefaultLayout(p) {
+                    var W = window.innerWidth || 1024, H = window.innerHeight || 768;
+                    var items = {};
+                    var visKeys = optKeys.filter(function(k) { return p.visible[k[0]] !== false; });
+                    var step = p.btnH + 6;
+                    var totalH = visKeys.length * p.btnH + Math.max(0, visKeys.length - 1) * 6;
+                    var startY = p.ctrlPos === 'top' ? 14 : (p.ctrlPos === 'bottom' ? Math.max(14, H - totalH - 14) : Math.max(14, (H - totalH) / 2));
+                    var cx = p.ctrlSide === 'left' ? 8 : Math.max(8, W - p.btnW - 8);
+                    visKeys.forEach(function(k, idx) {
+                      items[k[0]] = { x: cx / W, y: (startY + idx * step) / H, w: p.btnW, h: p.btnH };
+                    });
+                    var navTotal = p.navSize * 3 + 20;
+                    var ny = p.navPos === 'top' ? 14 : (p.navPos === 'center' ? Math.max(14, (H - navTotal) / 2) : Math.max(14, H - navTotal - 18));
+                    var nx = p.navSide === 'left' ? 10 : Math.max(10, W - p.navSize - 10);
+                    navKeys.forEach(function(n, idx) {
+                      items[n[0]] = { x: nx / W, y: (ny + idx * (p.navSize + 10)) / H, w: p.navSize, h: p.navSize };
+                    });
+                    return items;
+                  }
 
                   function defaultProfile() {
-                    return {
-                      btnSize: 32, navSize: 54, sens: 1.0,
-                      ctrlSide: 'left', ctrlPos: 'center',
-                      navSide: 'right', navPos: 'bottom',
-                      visible: {
-                        control:true, multi:true, audio:true, awake:true, rotate:true,
-                        banners:true, notify:true, vol:true, expand43:true, fit:true,
-                        fullscreen:true, settings:true, hide:true
-                      }
+                    var vis = {};
+                    optKeys.forEach(function(k) { vis[k[0]] = true; });
+                    var p = {
+                      btnH: 30, btnW: 102, navSize: 56, sens: 1.0,
+                      ctrlSide: 'left', ctrlPos: 'center', navSide: 'right', navPos: 'bottom',
+                      visible: vis, customItems: null
                     };
+                    p.customItems = computeDefaultLayout(p);
+                    return p;
                   }
 
                   function profileKey() {
                     var ori = window.innerWidth > window.innerHeight ? 'land' : 'port';
-                    return 'mp_web_cfg_' + ori + '_' + state.fitFill;
+                    return 'mp_web_v3_' + ori + '_' + state.fitFill;
                   }
 
-                  function loadProfile() {
+                  function loadProfile(k) {
                     try {
-                      var raw = localStorage.getItem(profileKey());
+                      var raw = localStorage.getItem(k || profileKey());
                       if (raw) {
                         var parsed = JSON.parse(raw);
-                        var def = defaultProfile();
-                        for (var k in def) if (!(k in parsed)) parsed[k] = def[k];
+                        if (!parsed.customItems) parsed.customItems = computeDefaultLayout(parsed);
                         return parsed;
                       }
                     } catch (e) {}
                     return defaultProfile();
                   }
 
-                  function saveProfile(p) {
-                    try { localStorage.setItem(profileKey(), JSON.stringify(p)); } catch (e) {}
+                  function saveProfile(p, k) {
+                    try { localStorage.setItem(k || profileKey(), JSON.stringify(p)); } catch (e) {}
                   }
 
-                  var audioCtx = null, nextPlayTime = 0, activeUrl = null, bannerTimer = null;
+                  var audioCtx = null, nextPlayTime = 0, bannerTimer = null;
                   var touchMap = {}, touchAnchors = {};
 
                   function unlockAudio() {
@@ -490,7 +621,7 @@ class SafariWebServer(
                           state.keepAwake = !!msg.keepAwake;
                           state.expand43 = !!msg.expand43;
                           state.canExpand43 = !!msg.canExpand43;
-                          renderPanels();
+                          renderHud();
                         } else if (msg.type === 'banner' && state.banners) {
                           bannerEl.textContent = msg.app + ': ' + [msg.title, msg.text].filter(Boolean).join(' — ');
                           bannerEl.classList.remove('hidden');
@@ -501,112 +632,91 @@ class SafariWebServer(
                       return;
                     }
                     var arr = new Uint8Array(ev.data);
-                    if (arr.length < 2) return;
-                    if (arr[0] === 1) {
-                      var blob = new Blob([arr.subarray(1)], {type:'image/jpeg'});
-                      var url = URL.createObjectURL(blob);
-                      var oldUrl = activeUrl;
-                      activeUrl = url;
-                      screenEl.onload = function() {
-                        if (oldUrl) { try { URL.revokeObjectURL(oldUrl); } catch (e) {} }
-                      };
-                      screenEl.src = url;
-                    } else if (arr[0] === 2) {
-                      playPcm(ev.data);
-                    }
+                    if (arr.length > 1 && arr[0] === 2) playPcm(ev.data);
                   };
 
                   function sendJson(obj) {
                     if (ws.readyState === 1) ws.send(JSON.stringify(obj));
                   }
 
-                  function makeBtn(label, cls, height, fn) {
-                    var b = document.createElement('button');
-                    b.className = 'btn ' + (cls || '');
-                    b.textContent = label;
-                    b.style.height = height + 'px';
-                    b.style.padding = '2px 6px';
-                    b.onclick = function() { unlockAudio(); fn(); };
-                    return b;
-                  }
-
-                  function placeGroup(rail, el, pos) {
-                    var topSpacer = document.createElement('div');
-                    var botSpacer = document.createElement('div');
-                    if (pos === 'top') {
-                      rail.appendChild(el);
-                      botSpacer.className = 'spacer';
-                      rail.appendChild(botSpacer);
-                    } else if (pos === 'center') {
-                      topSpacer.className = 'spacer';
-                      botSpacer.className = 'spacer';
-                      rail.appendChild(topSpacer);
-                      rail.appendChild(el);
-                      rail.appendChild(botSpacer);
-                    } else {
-                      topSpacer.className = 'spacer';
-                      rail.appendChild(topSpacer);
-                      rail.appendChild(el);
+                  function labelAndAction(key) {
+                    switch (key) {
+                      case 'control': return [state.control ? 'Ctrl: ON' : 'Ctrl: OFF', state.control ? 'on' : '', function() { state.control = !state.control; renderHud(); }];
+                      case 'multi': return [state.multiTouch ? 'Multi: ON' : 'Multi: OFF', state.multiTouch ? 'on' : '', function() { state.multiTouch = !state.multiTouch; renderHud(); }];
+                      case 'audio': return [state.audio ? 'Audio: ON' : 'Audio: OFF', state.audio ? 'on' : 'warn', function() { state.audio = !state.audio; sendJson({type:'audio', enabled:state.audio}); renderHud(); }];
+                      case 'awake': return [state.keepAwake ? 'Awake: ON' : 'Awake: OFF', state.keepAwake ? 'on' : '', function() { state.keepAwake = !state.keepAwake; sendJson({type:'keepAwake', enabled:state.keepAwake}); renderHud(); }];
+                      case 'rotate': return ['Rotate', '', function() { sendJson({type:'nav', action:7}); }];
+                      case 'banners': return [state.banners ? 'Banners: ON' : 'Banners: OFF', state.banners ? 'on' : '', function() { state.banners = !state.banners; renderHud(); }];
+                      case 'notify': return ['Notify', '', function() { sendJson({type:'nav', action:3}); }];
+                      case 'volDown': return ['V−', '', function() { sendJson({type:'nav', action:5}); }];
+                      case 'volUp': return ['V+', '', function() { sendJson({type:'nav', action:4}); }];
+                      case 'expand43': return [state.expand43 ? '4:3: ON' : '4:3: OFF', state.expand43 ? 'on' : '', function() { if (!state.canExpand43) return; state.expand43 = !state.expand43; sendJson({type:'expand43', enabled:state.expand43}); renderHud(); }];
+                      case 'fit': return [state.fitFill === 'fill' ? 'Fill' : 'Fit', '', function() { state.fitFill = state.fitFill === 'fit' ? 'fill' : 'fit'; renderHud(); }];
+                      case 'fullscreen': return ['Full Screen', '', toggleFullscreen];
+                      case 'settings': return ['Customize', '', openSettings];
+                      case 'hide': return ['Hide', '', function() { state.hideCtrls = true; renderHud(); }];
                     }
+                    return [key, '', function(){}];
                   }
 
-                  function renderPanels() {
+                  function renderHud() {
+                    var old = stage.querySelectorAll('.hudItem');
+                    for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
+
                     var p = loadProfile();
-                    var railW = Math.max(78, Math.min(140, Math.round(p.navSize * 1.45)));
-                    leftRail.style.width = railW + 'px';
-                    rightRail.style.width = railW + 'px';
-                    videoWrap.style.left = railW + 'px';
-                    videoWrap.style.right = railW + 'px';
+                    var W = window.innerWidth || 1024, H = window.innerHeight || 768;
+                    var leftGutter = p.ctrlSide === 'left' && !state.hideCtrls ? (p.btnW + 16) : 0;
+                    var rightGutter = p.ctrlSide === 'right' && !state.hideCtrls ? (p.btnW + 16) : 0;
+                    if (p.navSide === 'left') leftGutter = Math.max(leftGutter, p.navSize + 18);
+                    else rightGutter = Math.max(rightGutter, p.navSize + 18);
+                    videoWrap.style.left = leftGutter + 'px';
+                    videoWrap.style.right = rightGutter + 'px';
                     screenEl.className = state.fitFill === 'fill' ? 'fill' : '';
 
-                    leftRail.innerHTML = '';
-                    rightRail.innerHTML = '';
-
-                    var ctrlGroup = document.createElement('div');
-                    ctrlGroup.className = 'group';
-
                     if (state.hideCtrls) {
-                      ctrlGroup.appendChild(makeBtn('Show', 'on', p.btnSize, function() { state.hideCtrls = false; renderPanels(); }));
+                      var sb = document.createElement('button');
+                      sb.className = 'hudItem btn on';
+                      sb.textContent = 'Ctrls';
+                      sb.style.left = (p.ctrlSide === 'left' ? 8 : (W - 60)) + 'px';
+                      sb.style.top = '10px';
+                      sb.style.width = '52px';
+                      sb.style.height = '28px';
+                      sb.onclick = function() { state.hideCtrls = false; renderHud(); };
+                      stage.appendChild(sb);
                     } else {
-                      var v = p.visible || {};
-                      if (v.control !== false) ctrlGroup.appendChild(makeBtn(state.control ? 'Ctrl: ON' : 'Ctrl: OFF', state.control ? 'on' : '', p.btnSize, function() { state.control = !state.control; renderPanels(); }));
-                      if (v.multi !== false) ctrlGroup.appendChild(makeBtn(state.multiTouch ? 'Multi: ON' : 'Multi: OFF', state.multiTouch ? 'on' : '', p.btnSize, function() { state.multiTouch = !state.multiTouch; renderPanels(); }));
-                      if (v.audio !== false) ctrlGroup.appendChild(makeBtn(state.audio ? 'Audio: ON' : 'Audio: OFF', state.audio ? 'on' : 'warn', p.btnSize, function() { state.audio = !state.audio; sendJson({type:'audio', enabled:state.audio}); renderPanels(); }));
-                      if (v.awake !== false) ctrlGroup.appendChild(makeBtn(state.keepAwake ? 'Awake: ON' : 'Awake: OFF', state.keepAwake ? 'on' : '', p.btnSize, function() { state.keepAwake = !state.keepAwake; sendJson({type:'keepAwake', enabled:state.keepAwake}); renderPanels(); }));
-                      if (v.rotate !== false) ctrlGroup.appendChild(makeBtn('Rotate', '', p.btnSize, function() { sendJson({type:'nav', action:7}); }));
-                      if (v.banners !== false) ctrlGroup.appendChild(makeBtn(state.banners ? 'Banners: ON' : 'Banners: OFF', state.banners ? 'on' : '', p.btnSize, function() { state.banners = !state.banners; renderPanels(); }));
-                      if (v.notify !== false) ctrlGroup.appendChild(makeBtn('Notify', '', p.btnSize, function() { sendJson({type:'nav', action:3}); }));
-                      if (v.vol !== false) {
-                        var vr = document.createElement('div');
-                        vr.style.display = 'flex'; vr.style.gap = '4px';
-                        var vd = makeBtn('V−', '', p.btnSize, function() { sendJson({type:'nav', action:5}); });
-                        var vu = makeBtn('V+', '', p.btnSize, function() { sendJson({type:'nav', action:4}); });
-                        vd.style.flex = '1'; vu.style.flex = '1';
-                        vr.appendChild(vd); vr.appendChild(vu);
-                        ctrlGroup.appendChild(vr);
-                      }
-                      if (v.expand43 !== false && state.canExpand43) ctrlGroup.appendChild(makeBtn(state.expand43 ? '4:3: ON' : '4:3: OFF', state.expand43 ? 'on' : '', p.btnSize, function() { state.expand43 = !state.expand43; sendJson({type:'expand43', enabled:state.expand43}); renderPanels(); }));
-                      if (v.fit !== false) ctrlGroup.appendChild(makeBtn(state.fitFill === 'fill' ? 'Fill' : 'Fit', '', p.btnSize, function() { state.fitFill = state.fitFill === 'fit' ? 'fill' : 'fit'; renderPanels(); }));
-                      if (v.fullscreen !== false) ctrlGroup.appendChild(makeBtn('Full Screen', '', p.btnSize, toggleFullscreen));
-                      if (v.settings !== false) ctrlGroup.appendChild(makeBtn('Customize', '', p.btnSize, openSettings));
-                      if (v.hide !== false) ctrlGroup.appendChild(makeBtn('Hide', '', p.btnSize, function() { state.hideCtrls = true; renderPanels(); }));
+                      optKeys.forEach(function(pair) {
+                        var k = pair[0];
+                        if (p.visible[k] === false) return;
+                        if (k === 'expand43' && !state.canExpand43) return;
+                        var item = p.customItems[k] || computeDefaultLayout(p)[k];
+                        if (!item) return;
+                        var info = labelAndAction(k);
+                        var b = document.createElement('button');
+                        b.className = 'hudItem btn ' + info[1];
+                        b.textContent = info[0];
+                        b.style.left = Math.round(item.x * W) + 'px';
+                        b.style.top = Math.round(item.y * H) + 'px';
+                        b.style.width = item.w + 'px';
+                        b.style.height = item.h + 'px';
+                        b.onclick = function() { unlockAudio(); info[2](); };
+                        stage.appendChild(b);
+                      });
                     }
 
-                    // Always-visible icon-only nav buttons (triangle, circle, square)
-                    var navGroup = document.createElement('div');
-                    navGroup.className = 'group';
-                    [['▢', 2], ['●', 1], ['◀', 0]].forEach(function(item) {
+                    // Always-visible icon-only nav buttons
+                    navKeys.forEach(function(nk) {
+                      var item = p.customItems[nk[0]] || computeDefaultLayout(p)[nk[0]];
                       var nb = document.createElement('button');
-                      nb.className = 'navBtn';
-                      nb.textContent = item[0];
-                      nb.style.height = p.navSize + 'px';
-                      nb.style.fontSize = Math.round(p.navSize * 0.44) + 'px';
-                      nb.onclick = function() { unlockAudio(); sendJson({type:'nav', action:item[1]}); };
-                      navGroup.appendChild(nb);
+                      nb.className = 'hudItem navBtn';
+                      nb.textContent = nk[1];
+                      nb.style.left = Math.round(item.x * W) + 'px';
+                      nb.style.top = Math.round(item.y * H) + 'px';
+                      nb.style.width = item.w + 'px';
+                      nb.style.height = item.h + 'px';
+                      nb.style.fontSize = Math.round(Math.min(item.w, item.h) * 0.45) + 'px';
+                      nb.onclick = function() { unlockAudio(); sendJson({type:'nav', action:nk[2]}); };
+                      stage.appendChild(nb);
                     });
-
-                    placeGroup(p.ctrlSide === 'right' ? rightRail : leftRail, ctrlGroup, p.ctrlPos);
-                    placeGroup(p.navSide === 'left' ? leftRail : rightRail, navGroup, p.navPos);
                   }
 
                   function toggleFullscreen() {
@@ -618,66 +728,159 @@ class SafariWebServer(
                     } else {
                       if (el.requestFullscreen) el.requestFullscreen();
                       else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
-                      else alert('On iPad Safari iOS 12, tap Share -> Add to Home Screen for true borderless fullscreen.');
+                      else alert('On iPad Safari iOS 12: tap Share -> Add to Home Screen to launch MirrorPad Web in true borderless full screen.');
                     }
                   }
 
                   function openSettings() {
                     var p = loadProfile();
                     document.getElementById('profileLabel').textContent = 'Profile: ' + profileKey();
-                    var btnSize = document.getElementById('btnSize');
-                    var navSize = document.getElementById('navSize');
-                    var sensRange = document.getElementById('sensRange');
-                    var ctrlSide = document.getElementById('ctrlSide');
-                    var ctrlPos = document.getElementById('ctrlPos');
-                    var navSide = document.getElementById('navSide');
-                    var navPos = document.getElementById('navPos');
-                    btnSize.value = p.btnSize; document.getElementById('btnSizeVal').textContent = p.btnSize;
+                    var btnH = document.getElementById('btnH'), btnW = document.getElementById('btnW');
+                    var navSize = document.getElementById('navSize'), sensRange = document.getElementById('sensRange');
+                    var ctrlSide = document.getElementById('ctrlSide'), ctrlPos = document.getElementById('ctrlPos');
+                    var navSide = document.getElementById('navSide'), navPos = document.getElementById('navPos');
+                    btnH.value = p.btnH; document.getElementById('btnHVal').textContent = p.btnH;
+                    btnW.value = p.btnW; document.getElementById('btnWVal').textContent = p.btnW;
                     navSize.value = p.navSize; document.getElementById('navSizeVal').textContent = p.navSize;
                     sensRange.value = p.sens; document.getElementById('sensVal').textContent = p.sens;
                     ctrlSide.value = p.ctrlSide; ctrlPos.value = p.ctrlPos;
                     navSide.value = p.navSide; navPos.value = p.navPos;
 
                     function sync() {
-                      p.btnSize = parseInt(btnSize.value, 10);
-                      p.navSize = parseInt(navSize.value, 10);
-                      p.sens = parseFloat(sensRange.value);
+                      p.btnH = parseInt(btnH.value, 10); p.btnW = parseInt(btnW.value, 10);
+                      p.navSize = parseInt(navSize.value, 10); p.sens = parseFloat(sensRange.value);
                       p.ctrlSide = ctrlSide.value; p.ctrlPos = ctrlPos.value;
                       p.navSide = navSide.value; p.navPos = navPos.value;
-                      document.getElementById('btnSizeVal').textContent = p.btnSize;
+                      p.customItems = computeDefaultLayout(p);
+                      document.getElementById('btnHVal').textContent = p.btnH;
+                      document.getElementById('btnWVal').textContent = p.btnW;
                       document.getElementById('navSizeVal').textContent = p.navSize;
                       document.getElementById('sensVal').textContent = p.sens;
                       saveProfile(p);
-                      renderPanels();
+                      renderHud();
                     }
-                    btnSize.oninput = navSize.oninput = sensRange.oninput = sync;
+                    btnH.oninput = btnW.oninput = navSize.oninput = sensRange.oninput = sync;
                     ctrlSide.onchange = ctrlPos.onchange = navSide.onchange = navPos.onchange = sync;
 
                     var checks = document.getElementById('visChecks');
                     checks.innerHTML = '';
                     optKeys.forEach(function(pair) {
-                      var row = document.createElement('label');
-                      row.className = 'srow';
-                      var cb = document.createElement('input');
-                      cb.type = 'checkbox';
-                      cb.checked = p.visible[pair[0]] !== false;
-                      cb.onchange = function() {
-                        p.visible[pair[0]] = cb.checked;
-                        saveProfile(p);
-                        renderPanels();
-                      };
-                      var span = document.createElement('span');
-                      span.textContent = pair[1];
-                      row.appendChild(span); row.appendChild(cb);
-                      checks.appendChild(row);
+                      var row = document.createElement('label'); row.className = 'srow';
+                      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = p.visible[pair[0]] !== false;
+                      cb.onchange = function() { p.visible[pair[0]] = cb.checked; p.customItems = computeDefaultLayout(p); saveProfile(p); renderHud(); };
+                      var sp = document.createElement('span'); sp.textContent = pair[1];
+                      row.appendChild(sp); row.appendChild(cb); checks.appendChild(row);
                     });
+
+                    var copyBox = document.getElementById('copyTargets');
+                    copyBox.innerHTML = '';
+                    var copyCbs = {};
+                    allModes.forEach(function(m) {
+                      var row = document.createElement('label'); row.className = 'srow';
+                      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = ('mp_web_v3_' + m) !== profileKey();
+                      copyCbs[m] = cb;
+                      var sp = document.createElement('span'); sp.textContent = m.replace('_', ' + ').toUpperCase();
+                      row.appendChild(sp); row.appendChild(cb); copyBox.appendChild(row);
+                    });
+                    document.getElementById('copySelectedBtn').onclick = function() {
+                      allModes.forEach(function(m) {
+                        if (copyCbs[m].checked) saveProfile(JSON.parse(JSON.stringify(p)), 'mp_web_v3_' + m);
+                      });
+                      alert('Copied layout to selected modes.');
+                    };
 
                     settingsModal.classList.remove('hidden');
                   }
 
-                  document.getElementById('closeSettings').onclick = function() {
+                  document.getElementById('closeSettings').onclick = function() { settingsModal.classList.add('hidden'); };
+
+                  document.getElementById('openDragEditor').onclick = function() {
                     settingsModal.classList.add('hidden');
+                    openDragEditor();
                   };
+
+                  function openDragEditor() {
+                    var p = loadProfile();
+                    var W = window.innerWidth || 1024, H = window.innerHeight || 768;
+                    var lg = p.ctrlSide === 'left' ? p.btnW + 16 : (p.navSide === 'left' ? p.navSize + 18 : 0);
+                    var rg = p.ctrlSide === 'right' ? p.btnW + 16 : (p.navSide === 'right' ? p.navSize + 18 : 0);
+                    editorScreenBox.style.left = lg + 'px';
+                    editorScreenBox.style.top = '0px';
+                    editorScreenBox.style.width = Math.max(100, W - lg - rg) + 'px';
+                    editorScreenBox.style.height = H + 'px';
+
+                    var selectedKey = null;
+                    var selW = document.getElementById('selW'), selH = document.getElementById('selH');
+                    var selName = document.getElementById('selName'), selVisBtn = document.getElementById('selVisBtn');
+
+                    function renderEditorItems() {
+                      editorItems.innerHTML = '';
+                      var keys = optKeys.map(function(k) { return [k[0], k[1], false]; })
+                        .concat(navKeys.map(function(n) { return [n[0], n[1], true]; }));
+                      keys.forEach(function(entry) {
+                        var k = entry[0], label = entry[1], isNav = entry[2];
+                        var item = p.customItems[k] || computeDefaultLayout(p)[k];
+                        if (!item) return;
+                        var el = document.createElement('div');
+                        el.className = 'hudItem ' + (isNav ? 'navBtn' : 'btn');
+                        if (!isNav && p.visible[k] === false) el.style.opacity = '0.32';
+                        if (selectedKey === k) el.classList.add('dragSel');
+                        el.textContent = label;
+                        el.style.left = Math.round(item.x * W) + 'px';
+                        el.style.top = Math.round(item.y * H) + 'px';
+                        el.style.width = item.w + 'px';
+                        el.style.height = item.h + 'px';
+
+                        var sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
+                        el.addEventListener('touchstart', function(e) {
+                          e.preventDefault();
+                          selectedKey = k;
+                          selName.textContent = label + (isNav ? ' (Always On)' : '');
+                          selW.value = item.w; selH.value = item.h;
+                          selVisBtn.disabled = isNav;
+                          var t = e.touches[0];
+                          sx = t.clientX; sy = t.clientY; ox = item.x * W; oy = item.y * H; dragging = true;
+                          renderEditorItems();
+                        }, {passive:false});
+                        el.addEventListener('touchmove', function(e) {
+                          if (!dragging) return;
+                          e.preventDefault();
+                          var t = e.touches[0];
+                          item.x = Math.max(0, Math.min((W - item.w) / W, (ox + t.clientX - sx) / W));
+                          item.y = Math.max(0, Math.min((H - item.h) / H, (oy + t.clientY - sy) / H));
+                          p.customItems[k] = item;
+                          el.style.left = Math.round(item.x * W) + 'px';
+                          el.style.top = Math.round(item.y * H) + 'px';
+                        }, {passive:false});
+                        el.addEventListener('touchend', function() { dragging = false; saveProfile(p); });
+                        editorItems.appendChild(el);
+                      });
+                    }
+
+                    selW.oninput = selH.oninput = function() {
+                      if (!selectedKey || !p.customItems[selectedKey]) return;
+                      p.customItems[selectedKey].w = parseInt(selW.value, 10);
+                      p.customItems[selectedKey].h = parseInt(selH.value, 10);
+                      saveProfile(p); renderEditorItems();
+                    };
+                    selVisBtn.onclick = function() {
+                      if (!selectedKey || selectedKey.indexOf('nav') === 0) return;
+                      p.visible[selectedKey] = (p.visible[selectedKey] === false);
+                      saveProfile(p); renderEditorItems();
+                    };
+                    document.getElementById('resetAutoBtn').onclick = function() {
+                      p.customItems = computeDefaultLayout(p);
+                      saveProfile(p); renderEditorItems();
+                    };
+                    document.getElementById('closeEditor').onclick = function() {
+                      saveProfile(p);
+                      hudEditor.classList.add('hidden');
+                      renderHud();
+                    };
+
+                    renderEditorItems();
+                    hudEditor.classList.remove('hidden');
+                  }
 
                   function mapPoint(touch) {
                     var rect = screenEl.getBoundingClientRect();
@@ -714,6 +917,7 @@ class SafariWebServer(
                     };
                   }
 
+                  var lastSentPt = {};
                   screenEl.addEventListener('touchstart', function(e) {
                     e.preventDefault();
                     unlockAudio();
@@ -725,6 +929,7 @@ class SafariWebServer(
                       if (pid === null) continue;
                       var pt = mapPoint(t);
                       touchAnchors[pid] = pt;
+                      lastSentPt[pid] = pt;
                       sendJson({type:'touch', pointerId:pid, action:0, x:pt.x, y:pt.y});
                     }
                   }, {passive:false});
@@ -737,6 +942,9 @@ class SafariWebServer(
                       if (!(t.identifier in touchMap)) continue;
                       var pid = touchMap[t.identifier];
                       var pt = applySens(pid, mapPoint(t));
+                      var prev = lastSentPt[pid];
+                      if (prev && Math.abs(pt.x - prev.x) < 0.002 && Math.abs(pt.y - prev.y) < 0.002) continue;
+                      lastSentPt[pid] = pt;
                       sendJson({type:'touch', pointerId:pid, action:1, x:pt.x, y:pt.y});
                     }
                   }, {passive:false});
@@ -750,15 +958,16 @@ class SafariWebServer(
                       var pt = applySens(pid, mapPoint(t));
                       delete touchMap[t.identifier];
                       delete touchAnchors[pid];
+                      delete lastSentPt[pid];
                       sendJson({type:'touch', pointerId:pid, action:act, x:pt.x, y:pt.y});
                     }
                   }
                   screenEl.addEventListener('touchend', function(e) { handleEnd(e, 2); }, {passive:false});
                   screenEl.addEventListener('touchcancel', function(e) { handleEnd(e, 3); }, {passive:false});
 
-                  window.addEventListener('resize', renderPanels);
+                  window.addEventListener('resize', renderHud);
                   bannerEl.onclick = function() { bannerEl.classList.add('hidden'); sendJson({type:'nav', action:3}); };
-                  renderPanels();
+                  renderHud();
                 })();
               </script>
             </body>

@@ -138,6 +138,17 @@ final class CustomizeViewController: UIViewController {
     }
 
     private func buildSections() {
+        // Section 0: BGMI / Free Fire Visual Drag-and-Drop Editor
+        let visualBtn = UIButton(type: .system)
+        visualBtn.setTitle("Open Visual Drag & Drop Editor (BGMI Style)", for: .normal)
+        visualBtn.setTitleColor(UIColor(red: 0.03, green: 0.18, blue: 0.29, alpha: 1.0), for: .normal)
+        visualBtn.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .bold)
+        visualBtn.backgroundColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+        visualBtn.layer.cornerRadius = 12
+        visualBtn.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        visualBtn.addTarget(self, action: #selector(openVisualEditorTapped), for: .touchUpInside)
+        contentStack.addArrangedSubview(visualBtn)
+
         // Section 1: Sizes & Sensitivity
         let sizeCard = makeCard(title: "Sizes & Touch Sensitivity")
         configureSlider(btnHeightSlider, min: 22, max: 56, action: #selector(sliderChanged))
@@ -204,7 +215,7 @@ final class CustomizeViewController: UIViewController {
 
         // Section 4: Actions
         let applyAllBtn = UIButton(type: .system)
-        applyAllBtn.setTitle("Copy This Layout to All Orientations & Modes", for: .normal)
+        applyAllBtn.setTitle("Copy Layout to Selected Modes...", for: .normal)
         applyAllBtn.setTitleColor(UIColor.white, for: .normal)
         applyAllBtn.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
         applyAllBtn.backgroundColor = UIColor(red: 0.118, green: 0.161, blue: 0.231, alpha: 1.0)
@@ -321,9 +332,25 @@ final class CustomizeViewController: UIViewController {
         for (k, sw) in visibilitySwitches {
             currentProfile.visibleControls[k] = sw.isOn
         }
+        let refSize = selectedLandscape ? CGSize(width: 1024, height: 768) : CGSize(width: 768, height: 1024)
+        currentProfile.rebuildItemRectsFromSliders(containerSize: refSize)
         refreshLabels()
         CustomizationStore.shared.save(currentProfile, isLandscape: selectedLandscape, isFill: selectedFill)
         onChanged?()
+    }
+
+    @objc private func openVisualEditorTapped() {
+        saveFromUI()
+        let vc = VisualLayoutEditorViewController(
+            initialLandscape: selectedLandscape,
+            initialFill: selectedFill
+        )
+        vc.modalPresentationStyle = .fullScreen
+        vc.onChanged = { [weak self] in
+            self?.loadSelectedProfileIntoUI()
+            self?.onChanged?()
+        }
+        present(vc, animated: true, completion: nil)
     }
 
     @objc private func profileSelectorChanged() {
@@ -346,11 +373,15 @@ final class CustomizeViewController: UIViewController {
 
     @objc private func copyToAllTapped() {
         saveFromUI()
-        CustomizationStore.shared.applyToAll(currentProfile)
-        onChanged?()
-        let alert = UIAlertController(title: "Applied", message: "Copied this layout to Portrait/Landscape and Fit/Fill.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
-        present(alert, animated: true, completion: nil)
+        let picker = CopyModesViewController(
+            sourceLandscape: selectedLandscape,
+            sourceFill: selectedFill,
+            sourceProfile: currentProfile
+        ) { [weak self] in
+            self?.onChanged?()
+        }
+        picker.modalPresentationStyle = .overFullScreen
+        present(picker, animated: true, completion: nil)
     }
 
     @objc private func resetTapped() {

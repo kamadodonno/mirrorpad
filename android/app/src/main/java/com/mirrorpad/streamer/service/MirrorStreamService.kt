@@ -528,7 +528,7 @@ class MirrorStreamService : Service() {
             width = w,
             height = h,
             rotation = rot,
-            bitrateBps = if (maxLongEdge >= 1600) 8_000_000 else if (maxLongEdge >= 1280) 6_000_000 else 4_000_000,
+            bitrateBps = if (targetFps >= 120) 11_000_000 else if (maxLongEdge >= 1600) 8_000_000 else if (maxLongEdge >= 1280) 6_000_000 else 4_000_000,
             fps = targetFps,
             onConfig = { sps, pps ->
                 val payload = MirrorProtocol.buildVideoConfigPayload(w, h, rot, sps, pps)
@@ -557,9 +557,8 @@ class MirrorStreamService : Service() {
         return enc.start()
     }
 
-    private fun createJpegCapturer(w: Int, h: Int): Surface {
+    private fun createJpegCapturer(w: Int, h: Int): Triple<Surface, Int, Int> {
         jpegCapturer?.stop()
-        // Cap JPEG web dimensions to keep Safari smooth & responsive
         val scale = if (maxOf(w, h) > 960) 960f / maxOf(w, h).toFloat() else 1f
         val jw = roundTo16((w * scale).toInt())
         val jh = roundTo16((h * scale).toInt())
@@ -573,7 +572,7 @@ class MirrorStreamService : Service() {
             }
         )
         jpegCapturer = cap
-        return cap.start()
+        return Triple(cap.start(), jw, jh)
     }
 
     private fun selectActiveCaptureMode() {
@@ -585,7 +584,8 @@ class MirrorStreamService : Service() {
             if (jpegCapturer == null) {
                 h264Encoder?.stop()
                 h264Encoder = null
-                val surf = createJpegCapturer(currentEncWidth, currentEncHeight)
+                val (surf, jw, jh) = createJpegCapturer(currentEncWidth, currentEncHeight)
+                vd.resize(jw, jh, currentDensity)
                 vd.setSurface(surf)
                 broadcastServerStatus()
             }
@@ -595,6 +595,7 @@ class MirrorStreamService : Service() {
                 jpegCapturer = null
                 val surf = createH264Encoder(currentEncWidth, currentEncHeight, currentRotation)
                 if (surf != null) {
+                    vd.resize(currentEncWidth, currentEncHeight, currentDensity)
                     vd.setSurface(surf)
                 }
             }
@@ -620,14 +621,15 @@ class MirrorStreamService : Service() {
         currentDensity = dpi
 
         val usingJpeg = jpegCapturer != null && (tcpServer?.hasClients() != true)
-        val newSurface = if (usingJpeg) {
-            createJpegCapturer(w, h)
+        if (usingJpeg) {
+            val (surf, jw, jh) = createJpegCapturer(w, h)
+            vd.resize(jw, jh, dpi)
+            vd.setSurface(surf)
         } else {
-            createH264Encoder(w, h, rot)
-        } ?: return
-
-        vd.resize(w, h, dpi)
-        vd.setSurface(newSurface)
+            val newSurface = createH264Encoder(w, h, rot) ?: return
+            vd.resize(w, h, dpi)
+            vd.setSurface(newSurface)
+        }
         updateState { copy(videoWidth = w, videoHeight = h) }
         broadcastServerStatus()
     }

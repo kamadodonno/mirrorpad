@@ -12,15 +12,9 @@ final class StreamViewController: UIViewController {
     private let statusOverlay = UILabel()
     private let bannerButton = UIButton(type: .system)
     private var bannerHideTimer: Timer?
-
-    private let leftRail = UIView()
-    private let rightRail = UIView()
-    private let controlsScroll = UIScrollView()
-    private let controlsStack = UIStackView()
-    private let navStack = UIStackView()
     private let showControlsButton = UIButton(type: .system)
 
-    // Optional control buttons
+    // Optional control buttons (positioned freely via profile.itemRects)
     private let controlBtn = UIButton(type: .system)
     private let multiTouchBtn = UIButton(type: .system)
     private let audioBtn = UIButton(type: .system)
@@ -28,7 +22,6 @@ final class StreamViewController: UIViewController {
     private let rotateBtn = UIButton(type: .system)
     private let bannersBtn = UIButton(type: .system)
     private let notifyShadeBtn = UIButton(type: .system)
-    private let volRow = UIStackView()
     private let volDownBtn = UIButton(type: .system)
     private let volUpBtn = UIButton(type: .system)
     private let expand43Btn = UIButton(type: .system)
@@ -38,9 +31,36 @@ final class StreamViewController: UIViewController {
     private let disconnectBtn = UIButton(type: .system)
 
     // Always-visible icon-only navigation buttons (Triangle, Circle, Square)
-    private let navBackBtn = UIButton(type: .system)
-    private let navHomeBtn = UIButton(type: .system)
     private let navAppsBtn = UIButton(type: .system)
+    private let navHomeBtn = UIButton(type: .system)
+    private let navBackBtn = UIButton(type: .system)
+
+    private var controlMap: [(key: String, btn: UIButton)] {
+        return [
+            ("control", controlBtn),
+            ("multiTouch", multiTouchBtn),
+            ("audio", audioBtn),
+            ("keepAwake", keepAwakeBtn),
+            ("rotate", rotateBtn),
+            ("banners", bannersBtn),
+            ("notifyShade", notifyShadeBtn),
+            ("volDown", volDownBtn),
+            ("volUp", volUpBtn),
+            ("expand43", expand43Btn),
+            ("fitFill", fitFillBtn),
+            ("customize", customizeBtn),
+            ("hideControls", hideBtn),
+            ("disconnect", disconnectBtn)
+        ]
+    }
+
+    private var navMap: [(key: String, btn: UIButton)] {
+        return [
+            ("navApps", navAppsBtn),
+            ("navHome", navHomeBtn),
+            ("navBack", navBackBtn)
+        ]
+    }
 
     // Stream state
     private var localControlEnabled = true
@@ -58,10 +78,7 @@ final class StreamViewController: UIViewController {
     // Multi-touch pointer tracking
     private var activeTouchIds: [UITouch: UInt8] = [:]
     private var touchAnchors: [UInt8: CGPoint] = [:]
-
-    // Stored size constraints for smooth dynamic resizing
-    private var controlHeightConstraints: [String: NSLayoutConstraint] = [:]
-    private var navSizeConstraints: [(w: NSLayoutConstraint, h: NSLayoutConstraint)] = []
+    private var lastSentPoints: [UInt8: CGPoint] = [:]
 
     init(host: String, port: UInt16) {
         self.host = host
@@ -129,19 +146,6 @@ final class StreamViewController: UIViewController {
         }
         view.addSubview(videoView)
 
-        leftRail.backgroundColor = UIColor.black
-        rightRail.backgroundColor = UIColor.black
-        view.addSubview(leftRail)
-        view.addSubview(rightRail)
-
-        controlsScroll.showsVerticalScrollIndicator = false
-        controlsScroll.alwaysBounceVertical = false
-
-        controlsStack.axis = .vertical
-        controlsStack.spacing = 6
-        controlsStack.alignment = .fill
-        controlsScroll.addSubview(controlsStack)
-
         stylePanelButton(controlBtn, title: "Ctrl: ON", active: true, action: #selector(toggleControlTapped))
         stylePanelButton(multiTouchBtn, title: "Multi: ON", active: true, action: #selector(toggleMultiTouchTapped))
         stylePanelButton(audioBtn, title: "Audio: ON", active: true, action: #selector(toggleAudioTapped))
@@ -157,52 +161,27 @@ final class StreamViewController: UIViewController {
         stylePanelButton(hideBtn, title: "Hide Ctrls", active: false, action: #selector(toggleControlsHiddenTapped))
         stylePanelButton(disconnectBtn, title: "Exit", active: false, danger: true, action: #selector(disconnectTapped))
 
-        volRow.axis = .horizontal
-        volRow.spacing = 6
-        volRow.distribution = .fillEqually
-        volRow.addArrangedSubview(volDownBtn)
-        volRow.addArrangedSubview(volUpBtn)
-
-        [
-            ("control", controlBtn), ("multiTouch", multiTouchBtn), ("audio", audioBtn),
-            ("keepAwake", keepAwakeBtn), ("rotate", rotateBtn), ("banners", bannersBtn),
-            ("notifyShade", notifyShadeBtn), ("volume", volRow), ("expand43", expand43Btn),
-            ("fitFill", fitFillBtn), ("customize", customizeBtn), ("hideControls", hideBtn),
-            ("disconnect", disconnectBtn)
-        ].forEach { key, item in
-            controlsStack.addArrangedSubview(item)
-            let hc = item.heightAnchor.constraint(equalToConstant: 30)
-            hc.isActive = true
-            controlHeightConstraints[key] = hc
+        for (_, b) in controlMap {
+            view.addSubview(b)
         }
-
-        showControlsButton.setTitle("Ctrls", for: .normal)
-        showControlsButton.setTitleColor(UIColor.white, for: .normal)
-        showControlsButton.titleLabel?.font = UIFont.systemFont(ofSize: 11, weight: .bold)
-        showControlsButton.backgroundColor = UIColor(red: 0.08, green: 0.14, blue: 0.24, alpha: 0.9)
-        showControlsButton.layer.cornerRadius = 12
-        showControlsButton.layer.borderWidth = 1
-        showControlsButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.24).cgColor
-        showControlsButton.addTarget(self, action: #selector(toggleControlsHiddenTapped), for: .touchUpInside)
-        view.addSubview(showControlsButton)
 
         // Icon-only always-visible nav buttons: Triangle (Back), Circle (Home), Square (Apps)
         styleNavIconButton(navAppsBtn, symbol: "▢", action: #selector(recentsTapped))
         styleNavIconButton(navHomeBtn, symbol: "●", action: #selector(homeTapped))
         styleNavIconButton(navBackBtn, symbol: "◀", action: #selector(backTapped))
-
-        navStack.axis = .vertical
-        navStack.spacing = 10
-        navStack.alignment = .center
-        [navAppsBtn, navHomeBtn, navBackBtn].forEach { nb in
-            navStack.addArrangedSubview(nb)
-            nb.translatesAutoresizingMaskIntoConstraints = false
-            let wc = nb.widthAnchor.constraint(equalToConstant: 56)
-            let hc = nb.heightAnchor.constraint(equalToConstant: 56)
-            wc.isActive = true
-            hc.isActive = true
-            navSizeConstraints.append((w: wc, h: hc))
+        for (_, nb) in navMap {
+            view.addSubview(nb)
         }
+
+        showControlsButton.setTitle("Ctrls", for: .normal)
+        showControlsButton.setTitleColor(UIColor.white, for: .normal)
+        showControlsButton.titleLabel?.font = UIFont.systemFont(ofSize: 11, weight: .bold)
+        showControlsButton.backgroundColor = UIColor(red: 0.08, green: 0.14, blue: 0.24, alpha: 0.92)
+        showControlsButton.layer.cornerRadius = 12
+        showControlsButton.layer.borderWidth = 1
+        showControlsButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.24).cgColor
+        showControlsButton.addTarget(self, action: #selector(toggleControlsHiddenTapped), for: .touchUpInside)
+        view.addSubview(showControlsButton)
 
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
         statusOverlay.text = "Connecting to \(host):\(port)..."
@@ -242,141 +221,80 @@ final class StreamViewController: UIViewController {
     private func applyProfileLayout() {
         let bounds = view.bounds
         guard bounds.width > 0 && bounds.height > 0 else { return }
+        let W = bounds.width
+        let H = bounds.height
         let p = activeProfile()
 
-        let btnH = max(22, min(56, p.controlButtonHeight))
-        let ctrlW = max(80, min(190, p.controlButtonWidth))
-        let navSz = max(44, min(96, p.navButtonSize))
-        let fontSz = max(10, min(15, btnH * 0.36))
-
-        // Map visibility flags
-        let visMap: [(String, UIView)] = [
-            ("control", controlBtn),
-            ("multiTouch", multiTouchBtn),
-            ("audio", audioBtn),
-            ("keepAwake", keepAwakeBtn),
-            ("rotate", rotateBtn),
-            ("banners", bannersBtn),
-            ("notifyShade", notifyShadeBtn),
-            ("volume", volRow),
-            ("expand43", expand43Btn),
-            ("fitFill", fitFillBtn),
-            ("customize", customizeBtn),
-            ("hideControls", hideBtn),
-            ("disconnect", disconnectBtn)
-        ]
-
-        var visibleCtrlCount = 0
-        for (key, itemView) in visMap {
-            let show = !controlsHidden && p.isVisible(key)
-            itemView.isHidden = !show
-            if show {
-                visibleCtrlCount += 1
+        // Reserve side gutters for always-visible nav buttons (◀ ● ▢) so they NEVER sit on top of videoView
+        var leftNavMaxX: CGFloat = 0
+        var rightNavMinX: CGFloat = W
+        for (key, _) in navMap {
+            guard let r = p.itemRects[key] else { continue }
+            let x = min(max(0, r.xNorm * W), max(0, W - r.width))
+            if x + r.width * 0.5 < W * 0.5 {
+                leftNavMaxX = max(leftNavMaxX, x + r.width + 6)
+            } else {
+                rightNavMinX = min(rightNavMinX, x - 6)
             }
         }
 
-        [controlBtn, multiTouchBtn, audioBtn, keepAwakeBtn, rotateBtn, bannersBtn,
-         notifyShadeBtn, volDownBtn, volUpBtn, expand43Btn, fitFillBtn, customizeBtn,
-         hideBtn, disconnectBtn].forEach { b in
-            b.titleLabel?.font = UIFont.systemFont(ofSize: fontSz, weight: .semibold)
-            b.layer.cornerRadius = max(7, btnH * 0.3)
+        // Also reserve gutter for side-docked optional controls when they sit near edges
+        var leftGutter = leftNavMaxX
+        var rightGutter = W - rightNavMinX
+        if !controlsHidden {
+            if p.controlsSide == .left {
+                leftGutter = max(leftGutter, p.controlButtonWidth + 16)
+            } else {
+                rightGutter = max(rightGutter, p.controlButtonWidth + 16)
+            }
         }
 
-        let navFontSz = max(18, navSz * 0.46)
-        [navAppsBtn, navHomeBtn, navBackBtn].forEach { nb in
-            nb.titleLabel?.font = UIFont.systemFont(ofSize: navFontSz, weight: .bold)
-            nb.layer.cornerRadius = max(12, navSz * 0.28)
-        }
-
-        // Compute side rail widths so neither controls nor nav EVER overlap videoView
-        let ctrlRailNeed = (controlsHidden || visibleCtrlCount == 0) ? 0 : (ctrlW + 16)
-        let navRailNeed = navSz + 18
-
-        var leftNeed: CGFloat = 0
-        var rightNeed: CGFloat = 0
-        if p.controlsSide == .left {
-            leftNeed = max(leftNeed, ctrlRailNeed)
-        } else {
-            rightNeed = max(rightNeed, ctrlRailNeed)
-        }
-        if p.navSide == .left {
-            leftNeed = max(leftNeed, navRailNeed)
-        } else {
-            rightNeed = max(rightNeed, navRailNeed)
-        }
-
-        // Keep minimum strip for Show button if controls are hidden on a side without nav
-        if controlsHidden {
-            if p.controlsSide == .left && leftNeed == 0 { leftNeed = 62 }
-            if p.controlsSide == .right && rightNeed == 0 { rightNeed = 62 }
-        }
-
-        leftRail.frame = CGRect(x: 0, y: 0, width: leftNeed, height: bounds.height)
-        rightRail.frame = CGRect(x: bounds.width - rightNeed, y: 0, width: rightNeed, height: bounds.height)
         videoView.frame = CGRect(
-            x: leftNeed,
+            x: leftGutter,
             y: 0,
-            width: max(80, bounds.width - leftNeed - rightNeed),
-            height: bounds.height
+            width: max(80, W - leftGutter - rightGutter),
+            height: H
         )
 
-        // Attach controlsScroll & navStack to their selected rails
-        let ctrlHost = p.controlsSide == .left ? leftRail : rightRail
-        if controlsScroll.superview !== ctrlHost {
-            controlsScroll.removeFromSuperview()
-            ctrlHost.addSubview(controlsScroll)
-        }
-        let navHost = p.navSide == .left ? leftRail : rightRail
-        if navStack.superview !== navHost {
-            navStack.removeFromSuperview()
-            navHost.addSubview(navStack)
-        }
-
-        // Position nav stack (Back, Home, Apps — icon-only, always visible)
-        let navWidth = min(navSz + 10, max(44, navHost.bounds.width - 10))
-        let navTotalH = navSz * 3 + 20
-        let navAvailH = max(0, navHost.bounds.height - navTotalH - 28)
-        let navY = 14 + navAvailH * min(max(p.navVerticalRatio, 0), 1)
-        navStack.frame = CGRect(
-            x: (navHost.bounds.width - navWidth) * 0.5,
-            y: navY,
-            width: navWidth,
-            height: navTotalH
-        )
-        for pair in navSizeConstraints {
-            pair.w.constant = navWidth
-            pair.h.constant = navSz
+        var visibleCount = 0
+        for (key, btn) in controlMap {
+            let show = !controlsHidden && p.isVisible(key)
+            btn.isHidden = !show
+            if show, let r = p.itemRects[key] {
+                visibleCount += 1
+                let x = min(max(0, r.xNorm * W), max(0, W - r.width))
+                let y = min(max(0, r.yNorm * H), max(0, H - r.height))
+                btn.frame = CGRect(x: x, y: y, width: r.width, height: r.height)
+                let fontSz = max(10, min(15, r.height * 0.36))
+                btn.titleLabel?.font = UIFont.systemFont(ofSize: fontSz, weight: .semibold)
+                btn.layer.cornerRadius = max(7, r.height * 0.3)
+            }
         }
 
-        // Position control buttons
-        if controlsHidden || visibleCtrlCount == 0 {
-            controlsScroll.isHidden = true
+        for (key, nb) in navMap {
+            nb.isHidden = false
+            if let r = p.itemRects[key] {
+                var x = min(max(0, r.xNorm * W), max(0, W - r.width))
+                let y = min(max(0, r.yNorm * H), max(0, H - r.height))
+                // Clamp strictly outside videoView side edges
+                if x + r.width * 0.5 < W * 0.5 {
+                    x = min(x, max(0, videoView.frame.minX - r.width - 4))
+                } else {
+                    x = max(x, min(W - r.width, videoView.frame.maxX + 4))
+                }
+                nb.frame = CGRect(x: x, y: y, width: r.width, height: r.height)
+                let navFontSz = max(18, min(r.width, r.height) * 0.48)
+                nb.titleLabel?.font = UIFont.systemFont(ofSize: navFontSz, weight: .bold)
+                nb.layer.cornerRadius = max(12, min(r.width, r.height) * 0.28)
+            }
+        }
+
+        if controlsHidden || visibleCount == 0 {
             showControlsButton.isHidden = false
-            let sx: CGFloat = p.controlsSide == .left ? 8 : (bounds.width - 54 - 8)
+            let sx: CGFloat = p.controlsSide == .left ? 8 : (W - 62)
             showControlsButton.frame = CGRect(x: sx, y: 12, width: 54, height: 28)
         } else {
-            controlsScroll.isHidden = false
             showControlsButton.isHidden = true
-            let spacing: CGFloat = 6
-            let totalCtrlH = CGFloat(visibleCtrlCount) * btnH + CGFloat(max(0, visibleCtrlCount - 1)) * spacing
-            let maxScrollH = bounds.height - 24
-            let scrollH = min(totalCtrlH, maxScrollH)
-            let availCtrlH = max(0, bounds.height - scrollH - 24)
-            let ctrlY = 12 + availCtrlH * min(max(p.controlsVerticalRatio, 0), 1)
-            let actualCtrlW = min(ctrlW, max(72, ctrlHost.bounds.width - 12))
-
-            controlsScroll.frame = CGRect(
-                x: (ctrlHost.bounds.width - actualCtrlW) * 0.5,
-                y: ctrlY,
-                width: actualCtrlW,
-                height: scrollH
-            )
-            controlsScroll.contentSize = CGSize(width: actualCtrlW, height: totalCtrlH)
-            controlsStack.frame = CGRect(x: 0, y: 0, width: actualCtrlW, height: totalCtrlH)
-
-            for (key, _) in visMap {
-                controlHeightConstraints[key]?.constant = btnH
-            }
         }
 
         let bannerW = min(videoView.bounds.width - 20, 420)
@@ -398,7 +316,7 @@ final class StreamViewController: UIViewController {
         btn.setTitle(title, for: .normal)
         btn.setTitleColor(UIColor.white, for: .normal)
         btn.titleLabel?.adjustsFontSizeToFitWidth = true
-        btn.titleLabel?.minimumScaleFactor = 0.7
+        btn.titleLabel?.minimumScaleFactor = 0.65
         btn.layer.borderWidth = 1
         btn.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
         btn.contentEdgeInsets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
@@ -493,6 +411,7 @@ final class StreamViewController: UIViewController {
         if !multiTouchEnabled {
             activeTouchIds.removeAll()
             touchAnchors.removeAll()
+            lastSentPoints.removeAll()
         }
         refreshAllButtons()
     }
@@ -589,7 +508,7 @@ final class StreamViewController: UIViewController {
         dismiss(animated: true, completion: nil)
     }
 
-    // MARK: - Multi-Touch + Touch Sensitivity Forwarding
+    // MARK: - Multi-Touch + Touch Sensitivity + Micro-Jitter Filter
     private func allocatePointerId() -> UInt8? {
         let used = Set(activeTouchIds.values)
         for id in UInt8(0)..<UInt8(5) {
@@ -615,7 +534,6 @@ final class StreamViewController: UIViewController {
 
         for touch in touches {
             let loc = touch.location(in: videoView)
-            // Ignore accidental taps on the side rails outside videoView
             guard videoView.bounds.contains(loc) else { continue }
             if !multiTouchEnabled && !activeTouchIds.isEmpty {
                 continue
@@ -624,6 +542,7 @@ final class StreamViewController: UIViewController {
             activeTouchIds[touch] = ptrId
             let norm = videoView.normalizedPoint(for: loc)
             touchAnchors[ptrId] = norm
+            lastSentPoints[ptrId] = norm
             connection.sendTouch(pointerId: ptrId, action: .down, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -635,6 +554,14 @@ final class StreamViewController: UIViewController {
             let loc = touch.location(in: videoView)
             let rawNorm = videoView.normalizedPoint(for: loc)
             let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
+            if let prev = lastSentPoints[ptrId] {
+                let dx = norm.x - prev.x
+                let dy = norm.y - prev.y
+                if (dx * dx + dy * dy) < (0.002 * 0.002) {
+                    continue
+                }
+            }
+            lastSentPoints[ptrId] = norm
             connection.sendTouch(pointerId: ptrId, action: .move, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -646,6 +573,7 @@ final class StreamViewController: UIViewController {
             let rawNorm = videoView.normalizedPoint(for: loc)
             let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
             touchAnchors.removeValue(forKey: ptrId)
+            lastSentPoints.removeValue(forKey: ptrId)
             connection.sendTouch(pointerId: ptrId, action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -657,6 +585,7 @@ final class StreamViewController: UIViewController {
             let rawNorm = videoView.normalizedPoint(for: loc)
             let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
             touchAnchors.removeValue(forKey: ptrId)
+            lastSentPoints.removeValue(forKey: ptrId)
             connection.sendTouch(pointerId: ptrId, action: .cancel, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -673,6 +602,7 @@ extension StreamViewController: MirrorConnectionDelegate {
         videoView.flush()
         activeTouchIds.removeAll()
         touchAnchors.removeAll()
+        lastSentPoints.removeAll()
         let msg = errorMessage ?? "Disconnected from phone"
         statusOverlay.isHidden = false
         statusOverlay.text = msg

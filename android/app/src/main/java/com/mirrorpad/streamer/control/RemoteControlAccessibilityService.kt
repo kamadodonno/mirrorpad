@@ -28,6 +28,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MirrorPadTouch"
+        private const val TAP_HOLD_THRESHOLD_MS = 140L
+        private const val DRAG_SLOP_PX = 12.0
 
         @Volatile
         var instance: RemoteControlAccessibilityService? = null
@@ -152,14 +154,14 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     activePointers[effectiveId] = track
 
                     if (activePointers.size == 1 && !continuousSession && !gestureInFlight) {
-                        // Brief 30ms coalescing window: fast taps stay instant one-shot, holds & 2-finger touches start immediately
+                        // Wait 140ms: normal clicks lift before 140ms and fire an instant clean tap;
+                        // holding >140ms, moving >12px, or adding a 2nd finger enters continuous hold/drag mode.
                         handler.removeCallbacks(pendingHoldStart)
-                        handler.postDelayed(pendingHoldStart, 30L)
+                        handler.postDelayed(pendingHoldStart, TAP_HOLD_THRESHOLD_MS)
                     } else {
                         handler.removeCallbacks(pendingHoldStart)
                         continuousSession = true
                         if (hadActiveStrokes) {
-                            // Clear stroke chain so all currently-down pointers dispatch together cleanly
                             for (t in activePointers.values) {
                                 t.activeStroke = null
                             }
@@ -179,7 +181,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                             (pt.x - track.downPoint.x).toDouble(),
                             (pt.y - track.downPoint.y).toDouble()
                         )
-                        if (dist >= 10.0) {
+                        if (dist >= DRAG_SLOP_PX) {
                             track.moved = true
                             handler.removeCallbacks(pendingHoldStart)
                             continuousSession = true
@@ -198,7 +200,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
                         handler.removeCallbacks(pendingHoldStart)
                         activePointers.clear()
-                        dispatchSingleTap(pt, 40L)
+                        dispatchSingleTap(pt, 35L)
                     } else {
                         handler.removeCallbacks(pendingHoldStart)
                         continuousSession = true
@@ -285,7 +287,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 break
             }
         }
-        val chunkDuration = if (anyMovingOrEnding) 24L else 90L
+        // Short 18ms chunks while actively dragging/lifting; 55ms chunks while stationary holding
+        val chunkDuration = if (anyMovingOrEnding) 18L else 55L
 
         for (track in activePointers.values) {
             if (added >= maxStrokes) break
