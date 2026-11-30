@@ -41,8 +41,10 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Warning
@@ -77,6 +79,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -127,8 +130,10 @@ private fun MirrorPadScreen() {
     var relayBannerPref by remember { mutableStateOf(true) }
     var controlPref by remember { mutableStateOf(true) }
     var multiTouchPref by remember { mutableStateOf(true) }
+    var keepAwakePref by remember { mutableStateOf(false) }
     var expand43Pref by remember { mutableStateOf(false) }
     var maxResPref by remember { mutableIntStateOf(1280) }
+    var fpsPref by remember { mutableIntStateOf(60) }
 
     LaunchedEffect(state.isStreaming) {
         if (state.isStreaming) {
@@ -138,8 +143,10 @@ private fun MirrorPadScreen() {
             relayBannerPref = state.relayNotificationBanner
             controlPref = state.controlEnabled
             multiTouchPref = state.multiTouchEnabled
+            keepAwakePref = state.keepAwakeEnabled
             expand43Pref = state.expand43Enabled
             maxResPref = state.maxResolution
+            fpsPref = state.targetFps
         }
         while (true) {
             MirrorStreamService.refreshStatus(context)
@@ -161,8 +168,10 @@ private fun MirrorPadScreen() {
                 putExtra(MirrorStreamService.EXTRA_RELAY_NOTIF_BANNER, relayBannerPref)
                 putExtra(MirrorStreamService.EXTRA_CONTROL_ENABLED, controlPref)
                 putExtra(MirrorStreamService.EXTRA_MULTI_TOUCH_ENABLED, multiTouchPref)
+                putExtra(MirrorStreamService.EXTRA_KEEP_AWAKE, keepAwakePref)
                 putExtra(MirrorStreamService.EXTRA_EXPAND_43, expand43Pref)
                 putExtra(MirrorStreamService.EXTRA_MAX_RES, maxResPref)
+                putExtra(MirrorStreamService.EXTRA_FPS, fpsPref)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -235,7 +244,7 @@ private fun MirrorPadScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
                         text = "MirrorPad",
                         style = MaterialTheme.typography.headlineMedium,
@@ -273,7 +282,7 @@ private fun MirrorPadScreen() {
                     )
                     Text(
                         text = if (state.isStreaming) {
-                            "Resolution: ${state.videoWidth}×${state.videoHeight} • Native: ${state.nativeClientCount} • Web: ${state.webClientCount}"
+                            "Resolution: ${state.videoWidth}×${state.videoHeight} • ${state.targetFps}fps • Native: ${state.nativeClientCount} • Web: ${state.webClientCount}"
                         } else {
                             "Connect your phone and iPad to the same Wi-Fi, or turn on your phone Hotspot and join it from the iPad."
                         },
@@ -376,7 +385,7 @@ private fun MirrorPadScreen() {
                 }
             }
 
-            // Audio & Control Options Card
+            // Audio, Touch & Display Options Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(20.dp)
@@ -467,7 +476,7 @@ private fun MirrorPadScreen() {
                         icon = Icons.Rounded.TouchApp,
                         iconTint = if (controlPref) MaterialTheme.colorScheme.primary else Color(0xFF94A3B8),
                         title = "Allow iPad Remote Control",
-                        subtitle = if (controlPref) "Taps & swipes on iPad control phone" else "View-only mode (touches blocked)",
+                        subtitle = if (controlPref) "Taps, holds & swipes on iPad control phone" else "View-only mode",
                         checked = controlPref,
                         onCheckedChange = { enabled ->
                             controlPref = enabled
@@ -486,8 +495,8 @@ private fun MirrorPadScreen() {
                     ToggleRow(
                         icon = Icons.Rounded.TouchApp,
                         iconTint = if (multiTouchPref) MaterialTheme.colorScheme.secondary else Color(0xFF94A3B8),
-                        title = "Multi-Touch Gestures",
-                        subtitle = if (multiTouchPref) "Pinch-to-zoom & multi-finger input enabled" else "Single-finger touch mode",
+                        title = "Multi-Touch & Touch-and-Hold",
+                        subtitle = if (multiTouchPref) "Supports pinch, dual-touch & long hold" else "Single-finger touch mode",
                         checked = multiTouchPref,
                         onCheckedChange = { enabled ->
                             multiTouchPref = enabled
@@ -504,13 +513,32 @@ private fun MirrorPadScreen() {
                     )
 
                     ToggleRow(
+                        icon = Icons.Rounded.LightMode,
+                        iconTint = if (keepAwakePref) Color(0xFFFBBF24) else Color(0xFF94A3B8),
+                        title = "Keep Phone Screen Awake",
+                        subtitle = "Prevents 15s screen timeout while mirroring (also toggleable from iPad)",
+                        checked = keepAwakePref,
+                        onCheckedChange = { enabled ->
+                            keepAwakePref = enabled
+                            if (state.isStreaming) {
+                                context.startService(
+                                    Intent(context, MirrorStreamService::class.java).apply {
+                                        action = MirrorStreamService.ACTION_SET_KEEP_AWAKE
+                                        putExtra(MirrorStreamService.EXTRA_KEEP_AWAKE, enabled)
+                                    }
+                                )
+                            }
+                        }
+                    )
+
+                    ToggleRow(
                         icon = Icons.Rounded.AspectRatio,
                         iconTint = if (expand43Pref) MaterialTheme.colorScheme.secondary else Color(0xFF94A3B8),
                         title = "Expand Phone to 4:3 iPad Ratio",
                         subtitle = if (state.canExpand43) {
                             "Resizes display to 4:3 while mirroring and restores on stop"
                         } else {
-                            "Unavailable without one-time ADB grant (works with Dev Mode OFF afterwards)"
+                            "Unavailable without one-time ADB grant"
                         },
                         checked = expand43Pref,
                         onCheckedChange = { enabled ->
@@ -540,14 +568,18 @@ private fun MirrorPadScreen() {
                     )
 
                     Text(
-                        text = "Stream Resolution (iPad Air A7)",
+                        text = "Stream Resolution",
                         style = MaterialTheme.typography.labelLarge,
                         color = Color(0xFFCBD5E1)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(960 to "Smooth 960p", 1280 to "Balanced 1280p", 1600 to "Sharp 1600p").forEach { (res, label) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(960 to "960p Fast", 1280 to "1280p", 1600 to "1600p HD").forEach { (res, label) ->
                             FilterChip(
                                 selected = maxResPref == res,
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     maxResPref = res
                                     if (state.isStreaming) {
@@ -559,14 +591,99 @@ private fun MirrorPadScreen() {
                                         )
                                     }
                                 },
-                                label = { Text(label) }
+                                label = {
+                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             )
+                        }
+                    }
+
+                    Text(
+                        text = "Frame Rate Target",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color(0xFFCBD5E1)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(30 to "30 fps", 60 to "60 fps Smooth").forEach { (fps, label) ->
+                            FilterChip(
+                                selected = fpsPref == fps,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    fpsPref = fps
+                                    if (state.isStreaming) {
+                                        context.startService(
+                                            Intent(context, MirrorStreamService::class.java).apply {
+                                                action = MirrorStreamService.ACTION_SET_FPS
+                                                putExtra(MirrorStreamService.EXTRA_FPS, fps)
+                                            }
+                                        )
+                                    }
+                                },
+                                label = {
+                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.ScreenRotation,
+                                contentDescription = null,
+                                tint = if (state.canRotatePhone) Color(0xFF34D399) else Color(0xFFFBBF24)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("Remote Rotate Permission", color = Color.White, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = if (state.canRotatePhone) {
+                                        "Ready — iPad Rotate button can switch Portrait/Landscape"
+                                    } else {
+                                        "Grant 'Modify system settings' so iPad can rotate your phone"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                        }
+                        if (!state.canRotatePhone) {
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    }
+                                    context.startActivity(intent)
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Allow")
+                            }
                         }
                     }
                 }
             }
 
-            // Notification Relay Card (No Developer Mode needed!)
+            // Notification Relay Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(20.dp)
@@ -691,7 +808,7 @@ private fun MirrorPadScreen() {
                     }
                     Text(
                         text = if (state.accessibilityConnected) {
-                            "Your iPad can tap, multi-touch, drag, scroll, and use Back/Home/Apps."
+                            "Your iPad can tap, hold, multi-touch, drag, scroll, and keep screen awake."
                         } else {
                             "Enable 'MirrorPad Remote Touch Control' in Accessibility Settings so iPad taps control your phone."
                         },
@@ -786,6 +903,7 @@ private fun StatusBadge(active: Boolean) {
             Spacer(Modifier.width(6.dp))
             Text(
                 text = if (active) "LIVE" else "IDLE",
+                maxLines = 1,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color.White

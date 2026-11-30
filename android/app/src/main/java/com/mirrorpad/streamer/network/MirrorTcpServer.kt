@@ -19,7 +19,8 @@ class MirrorTcpServer(
     private val onTouch: (pointerId: Int, action: Int, xNorm: Float, yNorm: Float) -> Unit,
     private val onNav: (action: Int) -> Unit,
     private val onSetAudio: (enabled: Boolean) -> Unit,
-    private val onSetExpand43: (enabled: Boolean) -> Unit
+    private val onSetExpand43: (enabled: Boolean) -> Unit,
+    private val onSetKeepAwake: (enabled: Boolean) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -73,7 +74,7 @@ class MirrorTcpServer(
 
     inner class ClientSession(private val socket: Socket) {
         private val alive = AtomicBoolean(true)
-        private val queue = LinkedBlockingQueue<MirrorProtocol.Packet>(90)
+        private val queue = LinkedBlockingQueue<MirrorProtocol.Packet>(18)
         private var writerThread: Thread? = null
         private var readerThread: Thread? = null
 
@@ -154,6 +155,10 @@ class MirrorTcpServer(
 
                 MirrorProtocol.TYPE_SET_EXPAND_43 -> {
                     onSetExpand43((pkt.flags.toInt() and 0x01) != 0)
+                }
+
+                MirrorProtocol.TYPE_SET_KEEP_AWAKE -> {
+                    onSetKeepAwake((pkt.flags.toInt() and 0x01) != 0)
                 }
 
                 MirrorProtocol.TYPE_PING -> {

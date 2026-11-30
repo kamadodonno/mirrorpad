@@ -25,6 +25,7 @@ enum MirrorProtocol {
     static let typeSetAudioStream: UInt8 = 0x12
     static let typePong: UInt8 = 0x14
     static let typeSetExpand43: UInt8 = 0x15
+    static let typeSetKeepAwake: UInt8 = 0x16
 
     static let flagKeyframe: UInt8 = 0x01
 
@@ -43,6 +44,7 @@ enum MirrorProtocol {
         case volUp = 4
         case volDown = 5
         case powerMenu = 6
+        case rotate = 7
     }
 
     struct Packet {

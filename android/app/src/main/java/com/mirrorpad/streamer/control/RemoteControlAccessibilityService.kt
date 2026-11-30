@@ -4,16 +4,21 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.mirrorpad.streamer.display.DisplayAspectHelper
 import com.mirrorpad.streamer.protocol.MirrorProtocol
 import kotlin.math.hypot
 import kotlin.math.max
@@ -42,11 +47,13 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         var downPoint: PointF,
         var lastSentPoint: PointF,
         var currentPoint: PointF,
-        var downTimeMs: Long,
         var moved: Boolean = false,
         var isDown: Boolean = true,
         var activeStroke: GestureDescription.StrokeDescription? = null
     )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var keepAwakeView: View? = null
 
     private var gestureThread: HandlerThread? = null
     private var gestureHandler: Handler? = null
@@ -54,6 +61,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private val activePointers = LinkedHashMap<Int, PointerTrack>()
     private var gestureInFlight = false
     private var continuousSession = false
+
+    private val pendingHoldStart = Runnable {
+        if (activePointers.isNotEmpty() && !continuousSession) {
+            continuousSession = true
+            if (!gestureInFlight) {
+                dispatchMultiPointerStep()
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -64,6 +80,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        setKeepAwakeOverlay(false)
         if (instance === this) {
             instance = null
         }
@@ -80,6 +97,40 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         resetGestureState()
     }
 
+    fun setKeepAwakeOverlay(enabled: Boolean) {
+        mainHandler.post {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+            if (enabled) {
+                if (keepAwakeView != null) return@post
+                try {
+                    val v = View(this)
+                    val params = WindowManager.LayoutParams(
+                        1,
+                        1,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                        PixelFormat.TRANSPARENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                    }
+                    wm.addView(v, params)
+                    keepAwakeView = v
+                } catch (t: Throwable) {
+                    Log.w(TAG, "KeepAwake overlay failed", t)
+                }
+            } else {
+                val v = keepAwakeView ?: return@post
+                keepAwakeView = null
+                try {
+                    wm.removeViewImmediate(v)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun handleTouch(pointerId: Int, action: Int, xNorm: Float, yNorm: Float) {
         if (!isControlAllowed) return
         val effectiveId = if (isMultiTouchAllowed) pointerId else 0
@@ -91,17 +142,29 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         handler.post {
             when (action) {
                 MirrorProtocol.TOUCH_DOWN -> {
+                    val hadActiveStrokes = activePointers.values.any { it.activeStroke != null }
                     val track = PointerTrack(
                         pointerId = effectiveId,
                         downPoint = pt,
                         lastSentPoint = pt,
-                        currentPoint = pt,
-                        downTimeMs = System.currentTimeMillis()
+                        currentPoint = pt
                     )
                     activePointers[effectiveId] = track
 
-                    if (activePointers.size > 1 && !continuousSession) {
+                    if (activePointers.size == 1 && !continuousSession && !gestureInFlight) {
+                        // Brief 30ms coalescing window: fast taps stay instant one-shot, holds & 2-finger touches start immediately
+                        handler.removeCallbacks(pendingHoldStart)
+                        handler.postDelayed(pendingHoldStart, 30L)
+                    } else {
+                        handler.removeCallbacks(pendingHoldStart)
                         continuousSession = true
+                        if (hadActiveStrokes) {
+                            // Clear stroke chain so all currently-down pointers dispatch together cleanly
+                            for (t in activePointers.values) {
+                                t.activeStroke = null
+                            }
+                            gestureInFlight = false
+                        }
                         if (!gestureInFlight) {
                             dispatchMultiPointerStep()
                         }
@@ -116,8 +179,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                             (pt.x - track.downPoint.x).toDouble(),
                             (pt.y - track.downPoint.y).toDouble()
                         )
-                        if (dist >= 12.0) {
+                        if (dist >= 10.0) {
                             track.moved = true
+                            handler.removeCallbacks(pendingHoldStart)
                             continuousSession = true
                         }
                     }
@@ -132,11 +196,11 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     track.isDown = false
 
                     if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
-                        val heldMs = System.currentTimeMillis() - track.downTimeMs
-                        val tapDuration = if (heldMs >= 420L) 550L else 40L
+                        handler.removeCallbacks(pendingHoldStart)
                         activePointers.clear()
-                        dispatchSingleTap(pt, tapDuration)
+                        dispatchSingleTap(pt, 40L)
                     } else {
+                        handler.removeCallbacks(pendingHoldStart)
                         continuousSession = true
                         if (!gestureInFlight) {
                             dispatchMultiPointerStep()
@@ -145,12 +209,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 }
 
                 MirrorProtocol.TOUCH_CANCEL -> {
-                    val track = activePointers[effectiveId]
-                    if (track != null) {
-                        track.isDown = false
-                        if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
-                            activePointers.clear()
-                        } else if (!gestureInFlight) {
+                    val track = activePointers[effectiveId] ?: return@post
+                    track.isDown = false
+                    if (!continuousSession && activePointers.size == 1 && !gestureInFlight) {
+                        handler.removeCallbacks(pendingHoldStart)
+                        activePointers.clear()
+                    } else {
+                        handler.removeCallbacks(pendingHoldStart)
+                        continuousSession = true
+                        if (!gestureInFlight) {
                             dispatchMultiPointerStep()
                         }
                     }
@@ -169,6 +236,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             MirrorProtocol.NAV_POWER_MENU -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
             MirrorProtocol.NAV_VOL_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
             MirrorProtocol.NAV_VOL_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+            MirrorProtocol.NAV_ROTATE -> DisplayAspectHelper.togglePhoneRotation(this)
         }
     }
 
@@ -205,6 +273,19 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val builder = GestureDescription.Builder()
         var added = 0
         val toRemove = ArrayList<Int>()
+        var anyMovingOrEnding = false
+
+        for (track in activePointers.values) {
+            val dist = hypot(
+                (track.currentPoint.x - track.lastSentPoint.x).toDouble(),
+                (track.currentPoint.y - track.lastSentPoint.y).toDouble()
+            )
+            if (!track.isDown || dist >= 0.5) {
+                anyMovingOrEnding = true
+                break
+            }
+        }
+        val chunkDuration = if (anyMovingOrEnding) 24L else 90L
 
         for (track in activePointers.values) {
             if (added >= maxStrokes) break
@@ -219,16 +300,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 }
             }
             val keepAlive = track.isDown
-            val duration = if (keepAlive) 28L else 20L
             val nextStroke = try {
                 val prev = track.activeStroke
                 if (prev != null) {
-                    prev.continueStroke(path, 0L, duration, keepAlive)
+                    prev.continueStroke(path, 0L, chunkDuration, keepAlive)
                 } else {
-                    GestureDescription.StrokeDescription(path, 0L, duration, keepAlive)
+                    GestureDescription.StrokeDescription(path, 0L, chunkDuration, keepAlive)
                 }
             } catch (_: Exception) {
-                GestureDescription.StrokeDescription(path, 0L, duration, keepAlive)
+                GestureDescription.StrokeDescription(path, 0L, chunkDuration, keepAlive)
             }
 
             builder.addStroke(nextStroke)
@@ -258,7 +338,6 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             false
         }
         if (!ok) {
-            // Reset stroke handles on OEM rejection while keeping any down fingers fresh
             for (t in activePointers.values) {
                 t.activeStroke = null
             }
@@ -273,13 +352,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         override fun onCompleted(gestureDescription: GestureDescription?) {
             gestureInFlight = false
             if (activePointers.isNotEmpty()) {
-                val hasPendingLift = activePointers.values.any { !it.isDown }
-                val hasMoved = activePointers.values.any {
-                    it.currentPoint.x != it.lastSentPoint.x || it.currentPoint.y != it.lastSentPoint.y
-                }
-                if (hasPendingLift || hasMoved || activePointers.size >= 1) {
-                    dispatchMultiPointerStep()
-                }
+                dispatchMultiPointerStep()
             } else {
                 continuousSession = false
             }
@@ -291,6 +364,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     private fun resetGestureState() {
+        gestureHandler?.removeCallbacks(pendingHoldStart)
         activePointers.clear()
         gestureInFlight = false
         continuousSession = false

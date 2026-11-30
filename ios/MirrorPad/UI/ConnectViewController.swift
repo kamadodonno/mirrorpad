@@ -6,6 +6,7 @@ final class ConnectViewController: UIViewController {
     private var hosts: [DiscoveredHost] = []
 
     private let titleLabel = UILabel()
+    private let customizeButton = UIButton(type: .system)
     private let subtitleLabel = UILabel()
     private let wifiIpLabel = UILabel()
     private let ipTextField = UITextField()
@@ -52,6 +53,16 @@ final class ConnectViewController: UIViewController {
         titleLabel.text = "MirrorPad"
         titleLabel.font = UIFont.systemFont(ofSize: 32, weight: .bold)
         titleLabel.textColor = UIColor.white
+
+        customizeButton.setTitle("Customize UI & Touch", for: .normal)
+        customizeButton.setTitleColor(UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0), for: .normal)
+        customizeButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+        customizeButton.backgroundColor = UIColor(red: 0.118, green: 0.161, blue: 0.231, alpha: 1.0)
+        customizeButton.layer.cornerRadius = 10
+        customizeButton.layer.borderWidth = 1
+        customizeButton.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.45).cgColor
+        customizeButton.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        customizeButton.addTarget(self, action: #selector(customizeTapped), for: .touchUpInside)
 
         subtitleLabel.text = "Android Screen + Audio + Touch Receiver (iOS 12+)"
         subtitleLabel.font = UIFont.systemFont(ofSize: 15, weight: .regular)
@@ -123,7 +134,7 @@ final class ConnectViewController: UIViewController {
         emptyLabel.textAlignment = .center
         emptyLabel.numberOfLines = 0
 
-        [titleLabel, subtitleLabel, wifiIpLabel, manualCard, discoveredHeader, refreshButton, tableView, emptyLabel].forEach {
+        [titleLabel, customizeButton, subtitleLabel, wifiIpLabel, manualCard, discoveredHeader, refreshButton, tableView, emptyLabel].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
         }
@@ -136,11 +147,13 @@ final class ConnectViewController: UIViewController {
         NSLayoutConstraint.activate([
             titleLabel.topAnchor.constraint(equalTo: guide.topAnchor, constant: 20),
             titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 24),
-            titleLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
+
+            customizeButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            customizeButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
 
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+            subtitleLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
 
             wifiIpLabel.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 8),
             wifiIpLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
@@ -199,6 +212,13 @@ final class ConnectViewController: UIViewController {
     @objc private func refreshTapped() {
         updateWifiStatusLabel()
         discovery.start()
+    }
+
+    @objc private func customizeTapped() {
+        let isLand = view.bounds.width > view.bounds.height
+        let vc = CustomizeViewController(initialLandscape: isLand, initialFill: false)
+        vc.modalPresentationStyle = .fullScreen
+        present(vc, animated: true, completion: nil)
     }
 
     @objc private func connectTapped() {

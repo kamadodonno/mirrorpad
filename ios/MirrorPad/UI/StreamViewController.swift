@@ -10,65 +10,58 @@ final class StreamViewController: UIViewController {
     private let connection = MirrorConnection()
 
     private let statusOverlay = UILabel()
-    private let menuToggleButton = UIButton(type: .system)
-
-    // Side empty-space panels (used when video leaves left/right empty areas)
-    private let leftPanel = UIView()
-    private let rightPanel = UIView()
-
-    // Compact floating HUD (used when side panels are hidden or in Fill / 4:3 / Landscape-in-Portrait)
-    private let compactHud = UIView()
-    private let compactBottomNav = UIView()
-
-    // Notification banner pill
     private let bannerButton = UIButton(type: .system)
     private var bannerHideTimer: Timer?
 
-    // Side panel buttons
-    private let sideControlBtn = UIButton(type: .system)
-    private let sideMultiTouchBtn = UIButton(type: .system)
-    private let sideAudioBtn = UIButton(type: .system)
-    private let sideBannerToggleBtn = UIButton(type: .system)
-    private let sideNotifyShadeBtn = UIButton(type: .system)
-    private let sideVolUpBtn = UIButton(type: .system)
-    private let sideVolDownBtn = UIButton(type: .system)
-    private let sideExpand43Btn = UIButton(type: .system)
-    private let sideFitFillBtn = UIButton(type: .system)
-    private let sideSwapBtn = UIButton(type: .system)
-    private let sideHideBtn = UIButton(type: .system)
-    private let sideExitBtn = UIButton(type: .system)
+    private let leftRail = UIView()
+    private let rightRail = UIView()
+    private let controlsScroll = UIScrollView()
+    private let controlsStack = UIStackView()
+    private let navStack = UIStackView()
+    private let showControlsButton = UIButton(type: .system)
 
+    // Optional control buttons
+    private let controlBtn = UIButton(type: .system)
+    private let multiTouchBtn = UIButton(type: .system)
+    private let audioBtn = UIButton(type: .system)
+    private let keepAwakeBtn = UIButton(type: .system)
+    private let rotateBtn = UIButton(type: .system)
+    private let bannersBtn = UIButton(type: .system)
+    private let notifyShadeBtn = UIButton(type: .system)
+    private let volRow = UIStackView()
+    private let volDownBtn = UIButton(type: .system)
+    private let volUpBtn = UIButton(type: .system)
+    private let expand43Btn = UIButton(type: .system)
+    private let fitFillBtn = UIButton(type: .system)
+    private let customizeBtn = UIButton(type: .system)
+    private let hideBtn = UIButton(type: .system)
+    private let disconnectBtn = UIButton(type: .system)
+
+    // Always-visible icon-only navigation buttons (Triangle, Circle, Square)
     private let navBackBtn = UIButton(type: .system)
     private let navHomeBtn = UIButton(type: .system)
     private let navAppsBtn = UIButton(type: .system)
 
-    // Compact HUD buttons
-    private let hudControlBtn = UIButton(type: .system)
-    private let hudMultiTouchBtn = UIButton(type: .system)
-    private let hudAudioBtn = UIButton(type: .system)
-    private let hudNotifyBtn = UIButton(type: .system)
-    private let hudFitFillBtn = UIButton(type: .system)
-    private let hudHideBtn = UIButton(type: .system)
-    private let hudExitBtn = UIButton(type: .system)
-
-    private let compactBackBtn = UIButton(type: .system)
-    private let compactHomeBtn = UIButton(type: .system)
-    private let compactAppsBtn = UIButton(type: .system)
-
-    // State toggles
+    // Stream state
     private var localControlEnabled = true
     private var serverControlEnabled = true
     private var multiTouchEnabled = true
     private var audioStreamEnabled = true
+    private var keepAwakeEnabled = false
     private var showBannersEnabled = true
     private var serverNotifyBannerEnabled = true
     private var expand43Enabled = false
     private var canExpand43 = false
-    private var controlsVisible = true
-    private var swapSides = false
+    private var canRotatePhone = false
+    private var controlsHidden = false
 
-    // Multi-touch pointer tracking (up to 5 fingers)
+    // Multi-touch pointer tracking
     private var activeTouchIds: [UITouch: UInt8] = [:]
+    private var touchAnchors: [UInt8: CGPoint] = [:]
+
+    // Stored size constraints for smooth dynamic resizing
+    private var controlHeightConstraints: [String: NSLayoutConstraint] = [:]
+    private var navSizeConstraints: [(w: NSLayoutConstraint, h: NSLayoutConstraint)] = []
 
     init(host: String, port: UInt16) {
         self.host = host
@@ -103,7 +96,7 @@ final class StreamViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        layoutControlsForEmptySpace()
+        applyProfileLayout()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -117,11 +110,14 @@ final class StreamViewController: UIViewController {
         audioPlayer.stop()
     }
 
+    private func activeProfile() -> LayoutProfile {
+        let isLand = view.bounds.width > view.bounds.height
+        return CustomizationStore.shared.load(isLandscape: isLand, isFill: videoView.isAspectFill)
+    }
+
     private func setupUI() {
         view.backgroundColor = UIColor.black
 
-        videoView.frame = view.bounds
-        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         videoView.onFrameRendered = { [weak self] count in
             if count == 1 || count % 60 == 0 {
                 self?.statusOverlay.isHidden = true
@@ -131,169 +127,83 @@ final class StreamViewController: UIViewController {
             self?.statusOverlay.isHidden = false
             self?.statusOverlay.text = "Decoder: \(msg)"
         }
-        videoView.onVideoSizeChanged = { [weak self] _ in
-            self?.layoutControlsForEmptySpace()
-        }
         view.addSubview(videoView)
 
-        // Side panels
-        leftPanel.backgroundColor = UIColor.clear
-        rightPanel.backgroundColor = UIColor.clear
-        view.addSubview(leftPanel)
-        view.addSubview(rightPanel)
+        leftRail.backgroundColor = UIColor.black
+        rightRail.backgroundColor = UIColor.black
+        view.addSubview(leftRail)
+        view.addSubview(rightRail)
 
-        setupLeftPanelContents()
-        setupRightPanelContents()
-        setupCompactHud()
-        setupCompactBottomNav()
-        setupBannerAndStatus()
+        controlsScroll.showsVerticalScrollIndicator = false
+        controlsScroll.alwaysBounceVertical = false
 
-        refreshAllButtons()
-        layoutControlsForEmptySpace()
-    }
+        controlsStack.axis = .vertical
+        controlsStack.spacing = 6
+        controlsStack.alignment = .fill
+        controlsScroll.addSubview(controlsStack)
 
-    private func setupLeftPanelContents() {
-        stylePanelButton(sideControlBtn, title: "Control: ON", active: true, action: #selector(toggleControlTapped))
-        stylePanelButton(sideMultiTouchBtn, title: "Multi-Touch: ON", active: true, action: #selector(toggleMultiTouchTapped))
-        stylePanelButton(sideAudioBtn, title: "Audio: ON", active: true, action: #selector(toggleAudioTapped))
-        stylePanelButton(sideBannerToggleBtn, title: "Banners: ON", active: true, action: #selector(toggleBannersTapped))
-        stylePanelButton(sideNotifyShadeBtn, title: "Notifications", active: false, action: #selector(notificationsShadeTapped))
-        stylePanelButton(sideVolUpBtn, title: "Vol +", active: false, action: #selector(volUpTapped))
-        stylePanelButton(sideVolDownBtn, title: "Vol −", active: false, action: #selector(volDownTapped))
-        stylePanelButton(sideExpand43Btn, title: "4:3 Expand: OFF", active: false, action: #selector(toggleExpand43Tapped))
-        stylePanelButton(sideFitFillBtn, title: "Mode: Fit", active: false, action: #selector(toggleFitFillTapped))
-        stylePanelButton(sideSwapBtn, title: "Swap Sides", active: false, action: #selector(swapSidesTapped))
-        stylePanelButton(sideHideBtn, title: "Hide Panels", active: false, action: #selector(toggleControlsVisibilityTapped))
-        stylePanelButton(sideExitBtn, title: "Disconnect", active: false, danger: true, action: #selector(disconnectTapped))
+        stylePanelButton(controlBtn, title: "Ctrl: ON", active: true, action: #selector(toggleControlTapped))
+        stylePanelButton(multiTouchBtn, title: "Multi: ON", active: true, action: #selector(toggleMultiTouchTapped))
+        stylePanelButton(audioBtn, title: "Audio: ON", active: true, action: #selector(toggleAudioTapped))
+        stylePanelButton(keepAwakeBtn, title: "Awake: OFF", active: false, action: #selector(toggleKeepAwakeTapped))
+        stylePanelButton(rotateBtn, title: "Rotate", active: false, action: #selector(rotatePhoneTapped))
+        stylePanelButton(bannersBtn, title: "Banners: ON", active: true, action: #selector(toggleBannersTapped))
+        stylePanelButton(notifyShadeBtn, title: "Notify", active: false, action: #selector(notificationsShadeTapped))
+        stylePanelButton(volDownBtn, title: "V−", active: false, action: #selector(volDownTapped))
+        stylePanelButton(volUpBtn, title: "V+", active: false, action: #selector(volUpTapped))
+        stylePanelButton(expand43Btn, title: "4:3: OFF", active: false, action: #selector(toggleExpand43Tapped))
+        stylePanelButton(fitFillBtn, title: "Mode: Fit", active: false, action: #selector(toggleFitFillTapped))
+        stylePanelButton(customizeBtn, title: "Customize", active: false, action: #selector(openCustomizeTapped))
+        stylePanelButton(hideBtn, title: "Hide Ctrls", active: false, action: #selector(toggleControlsHiddenTapped))
+        stylePanelButton(disconnectBtn, title: "Exit", active: false, danger: true, action: #selector(disconnectTapped))
 
-        let volRow = UIStackView(arrangedSubviews: [sideVolDownBtn, sideVolUpBtn])
         volRow.axis = .horizontal
-        volRow.spacing = 8
+        volRow.spacing = 6
         volRow.distribution = .fillEqually
+        volRow.addArrangedSubview(volDownBtn)
+        volRow.addArrangedSubview(volUpBtn)
 
-        let stack = UIStackView(arrangedSubviews: [
-            sideControlBtn,
-            sideMultiTouchBtn,
-            sideAudioBtn,
-            sideBannerToggleBtn,
-            sideNotifyShadeBtn,
-            volRow,
-            sideExpand43Btn,
-            sideFitFillBtn,
-            sideSwapBtn,
-            sideHideBtn,
-            sideExitBtn
-        ])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.distribution = .fill
-        leftPanel.addSubview(stack)
+        [
+            ("control", controlBtn), ("multiTouch", multiTouchBtn), ("audio", audioBtn),
+            ("keepAwake", keepAwakeBtn), ("rotate", rotateBtn), ("banners", bannersBtn),
+            ("notifyShade", notifyShadeBtn), ("volume", volRow), ("expand43", expand43Btn),
+            ("fitFill", fitFillBtn), ("customize", customizeBtn), ("hideControls", hideBtn),
+            ("disconnect", disconnectBtn)
+        ].forEach { key, item in
+            controlsStack.addArrangedSubview(item)
+            let hc = item.heightAnchor.constraint(equalToConstant: 30)
+            hc.isActive = true
+            controlHeightConstraints[key] = hc
+        }
 
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leftPanel.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: leftPanel.trailingAnchor, constant: -12),
-            stack.centerYAnchor.constraint(equalTo: leftPanel.centerYAnchor),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: leftPanel.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: leftPanel.bottomAnchor, constant: -16)
-        ])
-    }
+        showControlsButton.setTitle("Ctrls", for: .normal)
+        showControlsButton.setTitleColor(UIColor.white, for: .normal)
+        showControlsButton.titleLabel?.font = UIFont.systemFont(ofSize: 11, weight: .bold)
+        showControlsButton.backgroundColor = UIColor(red: 0.08, green: 0.14, blue: 0.24, alpha: 0.9)
+        showControlsButton.layer.cornerRadius = 12
+        showControlsButton.layer.borderWidth = 1
+        showControlsButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.24).cgColor
+        showControlsButton.addTarget(self, action: #selector(toggleControlsHiddenTapped), for: .touchUpInside)
+        view.addSubview(showControlsButton)
 
-    private func setupRightPanelContents() {
-        styleThumbNavButton(navBackBtn, title: "◀  Back", action: #selector(backTapped))
-        styleThumbNavButton(navHomeBtn, title: "●  Home", action: #selector(homeTapped))
-        styleThumbNavButton(navAppsBtn, title: "▢  Apps", action: #selector(recentsTapped))
+        // Icon-only always-visible nav buttons: Triangle (Back), Circle (Home), Square (Apps)
+        styleNavIconButton(navAppsBtn, symbol: "▢", action: #selector(recentsTapped))
+        styleNavIconButton(navHomeBtn, symbol: "●", action: #selector(homeTapped))
+        styleNavIconButton(navBackBtn, symbol: "◀", action: #selector(backTapped))
 
-        let hint = UILabel()
-        hint.text = "NAVIGATION"
-        hint.font = UIFont.systemFont(ofSize: 11, weight: .bold)
-        hint.textColor = UIColor(white: 1.0, alpha: 0.45)
-        hint.textAlignment = .center
-
-        let navStack = UIStackView(arrangedSubviews: [hint, navAppsBtn, navHomeBtn, navBackBtn])
-        navStack.translatesAutoresizingMaskIntoConstraints = false
         navStack.axis = .vertical
-        navStack.spacing = 12
-        rightPanel.addSubview(navStack)
+        navStack.spacing = 10
+        navStack.alignment = .center
+        [navAppsBtn, navHomeBtn, navBackBtn].forEach { nb in
+            navStack.addArrangedSubview(nb)
+            nb.translatesAutoresizingMaskIntoConstraints = false
+            let wc = nb.widthAnchor.constraint(equalToConstant: 56)
+            let hc = nb.heightAnchor.constraint(equalToConstant: 56)
+            wc.isActive = true
+            hc.isActive = true
+            navSizeConstraints.append((w: wc, h: hc))
+        }
 
-        NSLayoutConstraint.activate([
-            navStack.leadingAnchor.constraint(equalTo: rightPanel.leadingAnchor, constant: 12),
-            navStack.trailingAnchor.constraint(equalTo: rightPanel.trailingAnchor, constant: -12),
-            navStack.bottomAnchor.constraint(equalTo: rightPanel.bottomAnchor, constant: -24),
-            navBackBtn.heightAnchor.constraint(equalToConstant: 54),
-            navHomeBtn.heightAnchor.constraint(equalToConstant: 54),
-            navAppsBtn.heightAnchor.constraint(equalToConstant: 54)
-        ])
-    }
-
-    private func setupCompactHud() {
-        compactHud.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
-        compactHud.layer.cornerRadius = 18
-        compactHud.layer.borderWidth = 1
-        compactHud.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
-        view.addSubview(compactHud)
-
-        stylePillButton(hudControlBtn, title: "Control", active: true, action: #selector(toggleControlTapped))
-        stylePillButton(hudMultiTouchBtn, title: "Multi", active: true, action: #selector(toggleMultiTouchTapped))
-        stylePillButton(hudAudioBtn, title: "Audio", active: true, action: #selector(toggleAudioTapped))
-        stylePillButton(hudNotifyBtn, title: "Notify", active: false, action: #selector(notificationsShadeTapped))
-        stylePillButton(hudFitFillBtn, title: "Fit", active: false, action: #selector(toggleFitFillTapped))
-        stylePillButton(hudHideBtn, title: "Hide", active: false, action: #selector(toggleControlsVisibilityTapped))
-        stylePillButton(hudExitBtn, title: "Exit", active: false, danger: true, action: #selector(disconnectTapped))
-
-        let row = UIStackView(arrangedSubviews: [
-            hudControlBtn,
-            hudMultiTouchBtn,
-            hudAudioBtn,
-            hudNotifyBtn,
-            hudFitFillBtn,
-            hudHideBtn,
-            hudExitBtn
-        ])
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.axis = .horizontal
-        row.spacing = 6
-        row.alignment = .center
-        compactHud.addSubview(row)
-
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: compactHud.topAnchor, constant: 6),
-            row.bottomAnchor.constraint(equalTo: compactHud.bottomAnchor, constant: -6),
-            row.leadingAnchor.constraint(equalTo: compactHud.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: compactHud.trailingAnchor, constant: -8)
-        ])
-    }
-
-    private func setupCompactBottomNav() {
-        compactBottomNav.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
-        compactBottomNav.layer.cornerRadius = 22
-        compactBottomNav.layer.borderWidth = 1
-        compactBottomNav.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
-        view.addSubview(compactBottomNav)
-
-        styleThumbNavButton(compactBackBtn, title: "◀ Back", action: #selector(backTapped))
-        styleThumbNavButton(compactHomeBtn, title: "● Home", action: #selector(homeTapped))
-        styleThumbNavButton(compactAppsBtn, title: "▢ Apps", action: #selector(recentsTapped))
-
-        let row = UIStackView(arrangedSubviews: [compactBackBtn, compactHomeBtn, compactAppsBtn])
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.axis = .horizontal
-        row.spacing = 10
-        row.distribution = .fillEqually
-        compactBottomNav.addSubview(row)
-
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: compactBottomNav.topAnchor, constant: 6),
-            row.bottomAnchor.constraint(equalTo: compactBottomNav.bottomAnchor, constant: -6),
-            row.leadingAnchor.constraint(equalTo: compactBottomNav.leadingAnchor, constant: 10),
-            row.trailingAnchor.constraint(equalTo: compactBottomNav.trailingAnchor, constant: -10),
-            compactBackBtn.heightAnchor.constraint(equalToConstant: 42),
-            compactHomeBtn.heightAnchor.constraint(equalToConstant: 42),
-            compactAppsBtn.heightAnchor.constraint(equalToConstant: 42)
-        ])
-    }
-
-    private func setupBannerAndStatus() {
         statusOverlay.translatesAutoresizingMaskIntoConstraints = false
         statusOverlay.text = "Connecting to \(host):\(port)..."
         statusOverlay.textColor = UIColor.white
@@ -304,17 +214,6 @@ final class StreamViewController: UIViewController {
         statusOverlay.layer.cornerRadius = 12
         statusOverlay.layer.masksToBounds = true
         view.addSubview(statusOverlay)
-
-        menuToggleButton.setTitle("Menu", for: .normal)
-        menuToggleButton.setTitleColor(UIColor.white, for: .normal)
-        menuToggleButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
-        menuToggleButton.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.78)
-        menuToggleButton.layer.cornerRadius = 15
-        menuToggleButton.layer.borderWidth = 1
-        menuToggleButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.25).cgColor
-        menuToggleButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
-        menuToggleButton.addTarget(self, action: #selector(toggleControlsVisibilityTapped), for: .touchUpInside)
-        view.addSubview(menuToggleButton)
 
         bannerButton.isHidden = true
         bannerButton.setTitleColor(UIColor.white, for: .normal)
@@ -332,73 +231,161 @@ final class StreamViewController: UIViewController {
         NSLayoutConstraint.activate([
             statusOverlay.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             statusOverlay.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            statusOverlay.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
-            statusOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
+            statusOverlay.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.7),
+            statusOverlay.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
             statusOverlay.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         ])
+
+        refreshAllButtons()
     }
 
-    private func layoutControlsForEmptySpace() {
+    private func applyProfileLayout() {
         let bounds = view.bounds
-        let videoRect = videoView.activeVideoRect()
-        let leftEmpty = videoRect.minX
-        let rightEmpty = bounds.width - videoRect.maxX
-        let hasSideEmptySpace = !videoView.isAspectFill && leftEmpty >= 110 && rightEmpty >= 110
+        guard bounds.width > 0 && bounds.height > 0 else { return }
+        let p = activeProfile()
 
-        menuToggleButton.sizeToFit()
-        let menuW = max(68, menuToggleButton.bounds.width)
-        menuToggleButton.frame = CGRect(x: bounds.width - menuW - 14, y: 12, width: menuW, height: 32)
+        let btnH = max(22, min(56, p.controlButtonHeight))
+        let ctrlW = max(80, min(190, p.controlButtonWidth))
+        let navSz = max(44, min(96, p.navButtonSize))
+        let fontSz = max(10, min(15, btnH * 0.36))
 
-        let bannerW = min(bounds.width - 32, 420)
-        bannerButton.frame = CGRect(x: (bounds.width - bannerW) * 0.5, y: 52, width: bannerW, height: 50)
+        // Map visibility flags
+        let visMap: [(String, UIView)] = [
+            ("control", controlBtn),
+            ("multiTouch", multiTouchBtn),
+            ("audio", audioBtn),
+            ("keepAwake", keepAwakeBtn),
+            ("rotate", rotateBtn),
+            ("banners", bannersBtn),
+            ("notifyShade", notifyShadeBtn),
+            ("volume", volRow),
+            ("expand43", expand43Btn),
+            ("fitFill", fitFillBtn),
+            ("customize", customizeBtn),
+            ("hideControls", hideBtn),
+            ("disconnect", disconnectBtn)
+        ]
 
-        if !controlsVisible {
-            leftPanel.isHidden = true
-            rightPanel.isHidden = true
-            compactHud.isHidden = true
-            compactBottomNav.isHidden = true
-            menuToggleButton.isHidden = false
-            menuToggleButton.setTitle("Menu", for: .normal)
-            return
+        var visibleCtrlCount = 0
+        for (key, itemView) in visMap {
+            let show = !controlsHidden && p.isVisible(key)
+            itemView.isHidden = !show
+            if show {
+                visibleCtrlCount += 1
+            }
         }
 
-        if hasSideEmptySpace {
-            // Put controls in empty left & right areas (zero overlap with mirrored phone screen!)
-            let leftFrame = CGRect(x: 0, y: 0, width: leftEmpty, height: bounds.height)
-            let rightFrame = CGRect(x: videoRect.maxX, y: 0, width: rightEmpty, height: bounds.height)
-            leftPanel.frame = swapSides ? rightFrame : leftFrame
-            rightPanel.frame = swapSides ? leftFrame : rightFrame
-            leftPanel.isHidden = false
-            rightPanel.isHidden = false
-            compactHud.isHidden = true
-            compactBottomNav.isHidden = true
-            menuToggleButton.isHidden = true
+        [controlBtn, multiTouchBtn, audioBtn, keepAwakeBtn, rotateBtn, bannersBtn,
+         notifyShadeBtn, volDownBtn, volUpBtn, expand43Btn, fitFillBtn, customizeBtn,
+         hideBtn, disconnectBtn].forEach { b in
+            b.titleLabel?.font = UIFont.systemFont(ofSize: fontSz, weight: .semibold)
+            b.layer.cornerRadius = max(7, btnH * 0.3)
+        }
+
+        let navFontSz = max(18, navSz * 0.46)
+        [navAppsBtn, navHomeBtn, navBackBtn].forEach { nb in
+            nb.titleLabel?.font = UIFont.systemFont(ofSize: navFontSz, weight: .bold)
+            nb.layer.cornerRadius = max(12, navSz * 0.28)
+        }
+
+        // Compute side rail widths so neither controls nor nav EVER overlap videoView
+        let ctrlRailNeed = (controlsHidden || visibleCtrlCount == 0) ? 0 : (ctrlW + 16)
+        let navRailNeed = navSz + 18
+
+        var leftNeed: CGFloat = 0
+        var rightNeed: CGFloat = 0
+        if p.controlsSide == .left {
+            leftNeed = max(leftNeed, ctrlRailNeed)
         } else {
-            // No side empty space (e.g. Fill mode, 4:3 Expand, or Landscape video in Portrait iPad)
-            leftPanel.isHidden = true
-            rightPanel.isHidden = true
-            compactHud.isHidden = false
-            compactBottomNav.isHidden = false
-            menuToggleButton.isHidden = false
-            menuToggleButton.setTitle("Hide", for: .normal)
-
-            let hudSize = compactHud.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-            let hudW = min(hudSize.width, bounds.width - 104)
-            compactHud.frame = CGRect(
-                x: max(12, (bounds.width - hudW) * 0.5),
-                y: 12,
-                width: hudW,
-                height: max(40, hudSize.height)
-            )
-
-            let navW = min(360, bounds.width - 28)
-            compactBottomNav.frame = CGRect(
-                x: (bounds.width - navW) * 0.5,
-                y: bounds.height - 68,
-                width: navW,
-                height: 54
-            )
+            rightNeed = max(rightNeed, ctrlRailNeed)
         }
+        if p.navSide == .left {
+            leftNeed = max(leftNeed, navRailNeed)
+        } else {
+            rightNeed = max(rightNeed, navRailNeed)
+        }
+
+        // Keep minimum strip for Show button if controls are hidden on a side without nav
+        if controlsHidden {
+            if p.controlsSide == .left && leftNeed == 0 { leftNeed = 62 }
+            if p.controlsSide == .right && rightNeed == 0 { rightNeed = 62 }
+        }
+
+        leftRail.frame = CGRect(x: 0, y: 0, width: leftNeed, height: bounds.height)
+        rightRail.frame = CGRect(x: bounds.width - rightNeed, y: 0, width: rightNeed, height: bounds.height)
+        videoView.frame = CGRect(
+            x: leftNeed,
+            y: 0,
+            width: max(80, bounds.width - leftNeed - rightNeed),
+            height: bounds.height
+        )
+
+        // Attach controlsScroll & navStack to their selected rails
+        let ctrlHost = p.controlsSide == .left ? leftRail : rightRail
+        if controlsScroll.superview !== ctrlHost {
+            controlsScroll.removeFromSuperview()
+            ctrlHost.addSubview(controlsScroll)
+        }
+        let navHost = p.navSide == .left ? leftRail : rightRail
+        if navStack.superview !== navHost {
+            navStack.removeFromSuperview()
+            navHost.addSubview(navStack)
+        }
+
+        // Position nav stack (Back, Home, Apps — icon-only, always visible)
+        let navWidth = min(navSz + 10, max(44, navHost.bounds.width - 10))
+        let navTotalH = navSz * 3 + 20
+        let navAvailH = max(0, navHost.bounds.height - navTotalH - 28)
+        let navY = 14 + navAvailH * min(max(p.navVerticalRatio, 0), 1)
+        navStack.frame = CGRect(
+            x: (navHost.bounds.width - navWidth) * 0.5,
+            y: navY,
+            width: navWidth,
+            height: navTotalH
+        )
+        for pair in navSizeConstraints {
+            pair.w.constant = navWidth
+            pair.h.constant = navSz
+        }
+
+        // Position control buttons
+        if controlsHidden || visibleCtrlCount == 0 {
+            controlsScroll.isHidden = true
+            showControlsButton.isHidden = false
+            let sx: CGFloat = p.controlsSide == .left ? 8 : (bounds.width - 54 - 8)
+            showControlsButton.frame = CGRect(x: sx, y: 12, width: 54, height: 28)
+        } else {
+            controlsScroll.isHidden = false
+            showControlsButton.isHidden = true
+            let spacing: CGFloat = 6
+            let totalCtrlH = CGFloat(visibleCtrlCount) * btnH + CGFloat(max(0, visibleCtrlCount - 1)) * spacing
+            let maxScrollH = bounds.height - 24
+            let scrollH = min(totalCtrlH, maxScrollH)
+            let availCtrlH = max(0, bounds.height - scrollH - 24)
+            let ctrlY = 12 + availCtrlH * min(max(p.controlsVerticalRatio, 0), 1)
+            let actualCtrlW = min(ctrlW, max(72, ctrlHost.bounds.width - 12))
+
+            controlsScroll.frame = CGRect(
+                x: (ctrlHost.bounds.width - actualCtrlW) * 0.5,
+                y: ctrlY,
+                width: actualCtrlW,
+                height: scrollH
+            )
+            controlsScroll.contentSize = CGSize(width: actualCtrlW, height: totalCtrlH)
+            controlsStack.frame = CGRect(x: 0, y: 0, width: actualCtrlW, height: totalCtrlH)
+
+            for (key, _) in visMap {
+                controlHeightConstraints[key]?.constant = btnH
+            }
+        }
+
+        let bannerW = min(videoView.bounds.width - 20, 420)
+        bannerButton.frame = CGRect(
+            x: videoView.frame.minX + (videoView.bounds.width - bannerW) * 0.5,
+            y: 16,
+            width: max(180, bannerW),
+            height: 50
+        )
     }
 
     private func stylePanelButton(
@@ -410,13 +397,11 @@ final class StreamViewController: UIViewController {
     ) {
         btn.setTitle(title, for: .normal)
         btn.setTitleColor(UIColor.white, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
         btn.titleLabel?.adjustsFontSizeToFitWidth = true
-        btn.titleLabel?.minimumScaleFactor = 0.75
-        btn.layer.cornerRadius = 12
+        btn.titleLabel?.minimumScaleFactor = 0.7
         btn.layer.borderWidth = 1
         btn.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
-        btn.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        btn.contentEdgeInsets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
         btn.backgroundColor = danger
             ? UIColor(red: 0.72, green: 0.15, blue: 0.15, alpha: 1.0)
             : (active
@@ -425,34 +410,12 @@ final class StreamViewController: UIViewController {
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    private func styleThumbNavButton(_ btn: UIButton, title: String, action: Selector) {
-        btn.setTitle(title, for: .normal)
+    private func styleNavIconButton(_ btn: UIButton, symbol: String, action: Selector) {
+        btn.setTitle(symbol, for: .normal)
         btn.setTitleColor(UIColor.white, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .bold)
-        btn.backgroundColor = UIColor(red: 0.12, green: 0.18, blue: 0.28, alpha: 0.95)
-        btn.layer.cornerRadius = 16
-        btn.layer.borderWidth = 1
-        btn.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.4).cgColor
-        btn.addTarget(self, action: action, for: .touchUpInside)
-    }
-
-    private func stylePillButton(
-        _ btn: UIButton,
-        title: String,
-        active: Bool,
-        danger: Bool = false,
-        action: Selector
-    ) {
-        btn.setTitle(title, for: .normal)
-        btn.setTitleColor(UIColor.white, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
-        btn.layer.cornerRadius = 13
-        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 9, bottom: 6, right: 9)
-        btn.backgroundColor = danger
-            ? UIColor(red: 0.78, green: 0.16, blue: 0.16, alpha: 1.0)
-            : (active
-                ? UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
-                : UIColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 1.0))
+        btn.backgroundColor = UIColor(red: 0.11, green: 0.17, blue: 0.27, alpha: 0.96)
+        btn.layer.borderWidth = 1.5
+        btn.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).cgColor
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
@@ -461,65 +424,63 @@ final class StreamViewController: UIViewController {
         let activeColor = UIColor(red: 0.01, green: 0.52, blue: 0.78, alpha: 1.0)
         let offColor = UIColor(red: 0.11, green: 0.15, blue: 0.22, alpha: 1.0)
         let warnColor = UIColor(red: 0.55, green: 0.18, blue: 0.18, alpha: 1.0)
+        let awakeColor = UIColor(red: 0.75, green: 0.50, blue: 0.08, alpha: 1.0)
         let phoneOffColor = UIColor(red: 0.35, green: 0.22, blue: 0.10, alpha: 1.0)
 
         if !serverControlEnabled {
-            sideControlBtn.setTitle("Control: Phone Off", for: .normal)
-            sideControlBtn.backgroundColor = phoneOffColor
-            hudControlBtn.setTitle("Phone Off", for: .normal)
-            hudControlBtn.backgroundColor = phoneOffColor
+            controlBtn.setTitle("Ctrl: Phone Off", for: .normal)
+            controlBtn.backgroundColor = phoneOffColor
         } else {
-            sideControlBtn.setTitle(localControlEnabled ? "Control: ON" : "Control: OFF", for: .normal)
-            sideControlBtn.backgroundColor = localControlEnabled ? activeColor : offColor
-            hudControlBtn.setTitle(localControlEnabled ? "Control: ON" : "Control: OFF", for: .normal)
-            hudControlBtn.backgroundColor = localControlEnabled ? activeColor : offColor
+            controlBtn.setTitle(localControlEnabled ? "Ctrl: ON" : "Ctrl: OFF", for: .normal)
+            controlBtn.backgroundColor = localControlEnabled ? activeColor : offColor
         }
 
-        sideMultiTouchBtn.setTitle(multiTouchEnabled ? "Multi-Touch: ON" : "Multi-Touch: OFF", for: .normal)
-        sideMultiTouchBtn.backgroundColor = multiTouchEnabled ? activeColor : offColor
-        sideMultiTouchBtn.isEnabled = effectiveControl
-        sideMultiTouchBtn.alpha = effectiveControl ? 1.0 : 0.45
+        multiTouchBtn.setTitle(multiTouchEnabled ? "Multi: ON" : "Multi: OFF", for: .normal)
+        multiTouchBtn.backgroundColor = multiTouchEnabled ? activeColor : offColor
+        multiTouchBtn.isEnabled = effectiveControl
+        multiTouchBtn.alpha = effectiveControl ? 1.0 : 0.45
 
-        hudMultiTouchBtn.setTitle(multiTouchEnabled ? "Multi: ON" : "Multi: OFF", for: .normal)
-        hudMultiTouchBtn.backgroundColor = multiTouchEnabled ? activeColor : offColor
-        hudMultiTouchBtn.isEnabled = effectiveControl
-        hudMultiTouchBtn.alpha = effectiveControl ? 1.0 : 0.45
+        audioBtn.setTitle(audioStreamEnabled ? "Audio: ON" : "Audio: OFF", for: .normal)
+        audioBtn.backgroundColor = audioStreamEnabled ? activeColor : warnColor
 
-        sideAudioBtn.setTitle(audioStreamEnabled ? "Audio: ON" : "Audio: Cancelled", for: .normal)
-        sideAudioBtn.backgroundColor = audioStreamEnabled ? activeColor : warnColor
-        hudAudioBtn.setTitle(audioStreamEnabled ? "Audio: ON" : "Audio: OFF", for: .normal)
-        hudAudioBtn.backgroundColor = audioStreamEnabled ? activeColor : warnColor
+        keepAwakeBtn.setTitle(keepAwakeEnabled ? "Awake: ON" : "Awake: OFF", for: .normal)
+        keepAwakeBtn.backgroundColor = keepAwakeEnabled ? awakeColor : offColor
 
-        sideBannerToggleBtn.setTitle(showBannersEnabled ? "Banners: ON" : "Banners: OFF", for: .normal)
-        sideBannerToggleBtn.backgroundColor = showBannersEnabled ? activeColor : offColor
+        bannersBtn.setTitle(showBannersEnabled ? "Banners: ON" : "Banners: OFF", for: .normal)
+        bannersBtn.backgroundColor = showBannersEnabled ? activeColor : offColor
 
         if canExpand43 {
-            sideExpand43Btn.setTitle(expand43Enabled ? "4:3 Expand: ON" : "4:3 Expand: OFF", for: .normal)
-            sideExpand43Btn.backgroundColor = expand43Enabled ? activeColor : offColor
-            sideExpand43Btn.alpha = 1.0
+            expand43Btn.setTitle(expand43Enabled ? "4:3: ON" : "4:3: OFF", for: .normal)
+            expand43Btn.backgroundColor = expand43Enabled ? activeColor : offColor
+            expand43Btn.alpha = 1.0
         } else {
-            sideExpand43Btn.setTitle("4:3 Expand (ADB)", for: .normal)
-            sideExpand43Btn.backgroundColor = offColor
-            sideExpand43Btn.alpha = 0.65
+            expand43Btn.setTitle("4:3 (ADB)", for: .normal)
+            expand43Btn.backgroundColor = offColor
+            expand43Btn.alpha = 0.65
         }
 
-        sideFitFillBtn.setTitle(videoView.isAspectFill ? "Mode: Fill" : "Mode: Fit", for: .normal)
-        hudFitFillBtn.setTitle(videoView.isAspectFill ? "Fill" : "Fit", for: .normal)
+        fitFillBtn.setTitle(videoView.isAspectFill ? "Mode: Fill" : "Mode: Fit", for: .normal)
+        rotateBtn.alpha = canRotatePhone ? 1.0 : 0.75
 
-        [navBackBtn, navHomeBtn, navAppsBtn, compactBackBtn, compactHomeBtn, compactAppsBtn, sideNotifyShadeBtn, hudNotifyBtn].forEach {
+        [navBackBtn, navHomeBtn, navAppsBtn, notifyShadeBtn].forEach {
             $0.isEnabled = effectiveControl
             $0.alpha = effectiveControl ? 1.0 : 0.45
         }
     }
 
-    @objc private func toggleControlsVisibilityTapped() {
-        controlsVisible.toggle()
-        layoutControlsForEmptySpace()
+    @objc private func toggleControlsHiddenTapped() {
+        controlsHidden.toggle()
+        applyProfileLayout()
     }
 
-    @objc private func swapSidesTapped() {
-        swapSides.toggle()
-        layoutControlsForEmptySpace()
+    @objc private func openCustomizeTapped() {
+        let isLand = view.bounds.width > view.bounds.height
+        let vc = CustomizeViewController(initialLandscape: isLand, initialFill: videoView.isAspectFill)
+        vc.modalPresentationStyle = .fullScreen
+        vc.onChanged = { [weak self] in
+            self?.applyProfileLayout()
+        }
+        present(vc, animated: true, completion: nil)
     }
 
     @objc private func toggleControlTapped() {
@@ -531,6 +492,7 @@ final class StreamViewController: UIViewController {
         multiTouchEnabled.toggle()
         if !multiTouchEnabled {
             activeTouchIds.removeAll()
+            touchAnchors.removeAll()
         }
         refreshAllButtons()
     }
@@ -540,6 +502,26 @@ final class StreamViewController: UIViewController {
         audioPlayer.setMuted(!audioStreamEnabled)
         connection.sendSetAudioEnabled(audioStreamEnabled)
         refreshAllButtons()
+    }
+
+    @objc private func toggleKeepAwakeTapped() {
+        keepAwakeEnabled.toggle()
+        connection.sendSetKeepAwake(keepAwakeEnabled)
+        refreshAllButtons()
+    }
+
+    @objc private func rotatePhoneTapped() {
+        if !canRotatePhone {
+            let alert = UIAlertController(
+                title: "Allow Rotate Permission on Phone",
+                message: "Open MirrorPad on your Android phone and tap 'Allow' next to Remote Rotate Permission (Modify system settings) so iPad can rotate your phone.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+            present(alert, animated: true, completion: nil)
+            return
+        }
+        connection.sendNav(.rotate)
     }
 
     @objc private func toggleBannersTapped() {
@@ -553,8 +535,8 @@ final class StreamViewController: UIViewController {
     @objc private func toggleExpand43Tapped() {
         if !canExpand43 {
             let alert = UIAlertController(
-                title: "4:3 Expand Needs One-Time Setup",
-                message: "Enable 'Expand Phone to 4:3 iPad Ratio' in the MirrorPad Android app first (uses a one-time ADB permission that works even with Developer Mode turned off).",
+                title: "4:3 Expand Not Ready",
+                message: "Enable 'Expand Phone to 4:3 iPad Ratio' in the Android app first.",
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
@@ -569,7 +551,7 @@ final class StreamViewController: UIViewController {
     @objc private func toggleFitFillTapped() {
         videoView.isAspectFill.toggle()
         refreshAllButtons()
-        layoutControlsForEmptySpace()
+        applyProfileLayout()
     }
 
     @objc private func notificationsShadeTapped() {
@@ -607,7 +589,7 @@ final class StreamViewController: UIViewController {
         dismiss(animated: true, completion: nil)
     }
 
-    // MARK: - Multi-Touch Forwarding to Android
+    // MARK: - Multi-Touch + Touch Sensitivity Forwarding
     private func allocatePointerId() -> UInt8? {
         let used = Set(activeTouchIds.values)
         for id in UInt8(0)..<UInt8(5) {
@@ -618,21 +600,30 @@ final class StreamViewController: UIViewController {
         return nil
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if !localControlEnabled || !serverControlEnabled {
-            controlsVisible.toggle()
-            layoutControlsForEmptySpace()
-            return
+    private func applySensitivity(pointerId: UInt8, rawNorm: CGPoint) -> CGPoint {
+        let sens = activeProfile().touchSensitivity
+        guard abs(sens - 1.0) > 0.01, let anchor = touchAnchors[pointerId] else {
+            return rawNorm
         }
+        let nx = min(max(anchor.x + (rawNorm.x - anchor.x) * sens, 0.0), 1.0)
+        let ny = min(max(anchor.y + (rawNorm.y - anchor.y) * sens, 0.0), 1.0)
+        return CGPoint(x: nx, y: ny)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard localControlEnabled, serverControlEnabled else { return }
 
         for touch in touches {
+            let loc = touch.location(in: videoView)
+            // Ignore accidental taps on the side rails outside videoView
+            guard videoView.bounds.contains(loc) else { continue }
             if !multiTouchEnabled && !activeTouchIds.isEmpty {
                 continue
             }
             guard let ptrId = allocatePointerId() else { continue }
             activeTouchIds[touch] = ptrId
-            let loc = touch.location(in: videoView)
             let norm = videoView.normalizedPoint(for: loc)
+            touchAnchors[ptrId] = norm
             connection.sendTouch(pointerId: ptrId, action: .down, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -642,7 +633,8 @@ final class StreamViewController: UIViewController {
         for touch in touches {
             guard let ptrId = activeTouchIds[touch] else { continue }
             let loc = touch.location(in: videoView)
-            let norm = videoView.normalizedPoint(for: loc)
+            let rawNorm = videoView.normalizedPoint(for: loc)
+            let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
             connection.sendTouch(pointerId: ptrId, action: .move, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -651,7 +643,9 @@ final class StreamViewController: UIViewController {
         for touch in touches {
             guard let ptrId = activeTouchIds.removeValue(forKey: touch) else { continue }
             let loc = touch.location(in: videoView)
-            let norm = videoView.normalizedPoint(for: loc)
+            let rawNorm = videoView.normalizedPoint(for: loc)
+            let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
+            touchAnchors.removeValue(forKey: ptrId)
             connection.sendTouch(pointerId: ptrId, action: .up, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -660,7 +654,9 @@ final class StreamViewController: UIViewController {
         for touch in touches {
             guard let ptrId = activeTouchIds.removeValue(forKey: touch) else { continue }
             let loc = touch.location(in: videoView)
-            let norm = videoView.normalizedPoint(for: loc)
+            let rawNorm = videoView.normalizedPoint(for: loc)
+            let norm = applySensitivity(pointerId: ptrId, rawNorm: rawNorm)
+            touchAnchors.removeValue(forKey: ptrId)
             connection.sendTouch(pointerId: ptrId, action: .cancel, xNorm: Float(norm.x), yNorm: Float(norm.y))
         }
     }
@@ -676,6 +672,7 @@ extension StreamViewController: MirrorConnectionDelegate {
         audioPlayer.stop()
         videoView.flush()
         activeTouchIds.removeAll()
+        touchAnchors.removeAll()
         let msg = errorMessage ?? "Disconnected from phone"
         statusOverlay.isHidden = false
         statusOverlay.text = msg
@@ -722,6 +719,8 @@ extension StreamViewController: MirrorConnectionDelegate {
         accessibilityReady: Bool,
         expand43: Bool,
         canExpand43: Bool,
+        canRotate: Bool,
+        keepAwake: Bool,
         notifyBanner: Bool
     ) {
         DispatchQueue.main.async {
@@ -729,6 +728,8 @@ extension StreamViewController: MirrorConnectionDelegate {
             self.serverControlEnabled = controlEnabled
             self.expand43Enabled = expand43
             self.canExpand43 = canExpand43
+            self.canRotatePhone = canRotate
+            self.keepAwakeEnabled = keepAwake
             self.serverNotifyBannerEnabled = notifyBanner
             self.audioPlayer.setMuted(!audioEnabled)
             self.refreshAllButtons()

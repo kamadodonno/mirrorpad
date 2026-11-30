@@ -14,6 +14,8 @@ protocol MirrorConnectionDelegate: AnyObject {
         accessibilityReady: Bool,
         expand43: Bool,
         canExpand43: Bool,
+        canRotate: Bool,
+        keepAwake: Bool,
         notifyBanner: Bool
     )
     func mirrorConnectionDidReceiveNotificationBanner(appName: String, title: String, text: String)
@@ -109,6 +111,16 @@ final class MirrorConnection {
     func sendSetExpand43(_ enabled: Bool) {
         let packet = MirrorProtocol.encodePacket(
             type: MirrorProtocol.typeSetExpand43,
+            flags: enabled ? 1 : 0,
+            timestampUs: 0,
+            payload: Data()
+        )
+        sendRaw(packet)
+    }
+
+    func sendSetKeepAwake(_ enabled: Bool) {
+        let packet = MirrorProtocol.encodePacket(
+            type: MirrorProtocol.typeSetKeepAwake,
             flags: enabled ? 1 : 0,
             timestampUs: 0,
             payload: Data()
@@ -228,9 +240,12 @@ final class MirrorConnection {
             let acc = (flags & 0x04) != 0
             let expand43 = (flags & 0x08) != 0
             let notifyBanner = (flags & 0x10) != 0
+            let keepAwake = (flags & 0x20) != 0
             var canExpand43 = false
+            var canRotate = false
             if let obj = try? JSONSerialization.jsonObject(with: payload, options: []) as? [String: Any] {
                 canExpand43 = (obj["canExpand43"] as? Bool) ?? false
+                canRotate = (obj["canRotate"] as? Bool) ?? false
             }
             delegate?.mirrorConnectionDidReceiveServerStatus(
                 audioEnabled: audio,
@@ -238,6 +253,8 @@ final class MirrorConnection {
                 accessibilityReady: acc,
                 expand43: expand43,
                 canExpand43: canExpand43,
+                canRotate: canRotate,
+                keepAwake: keepAwake,
                 notifyBanner: notifyBanner
             )
 

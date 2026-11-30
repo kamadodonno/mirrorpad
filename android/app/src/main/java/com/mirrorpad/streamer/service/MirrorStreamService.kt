@@ -1,6 +1,7 @@
 package com.mirrorpad.streamer.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -19,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Surface
@@ -53,15 +55,18 @@ data class StreamUiState(
     val notificationAccessReady: Boolean = false,
     val controlEnabled: Boolean = true,
     val multiTouchEnabled: Boolean = true,
+    val keepAwakeEnabled: Boolean = false,
     val accessibilityConnected: Boolean = false,
     val expand43Enabled: Boolean = false,
     val canExpand43: Boolean = false,
+    val canRotatePhone: Boolean = false,
     val nativeClientCount: Int = 0,
     val webClientCount: Int = 0,
     val endpoints: List<LocalEndpoint> = emptyList(),
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val maxResolution: Int = 1280,
+    val targetFps: Int = 60,
     val statusMessage: String = "Ready to mirror"
 )
 
@@ -75,8 +80,10 @@ class MirrorStreamService : Service() {
         const val ACTION_SET_NOTIFY_RELAY = "com.mirrorpad.streamer.SET_NOTIFY_RELAY"
         const val ACTION_SET_CONTROL = "com.mirrorpad.streamer.SET_CONTROL"
         const val ACTION_SET_MULTI_TOUCH = "com.mirrorpad.streamer.SET_MULTI_TOUCH"
+        const val ACTION_SET_KEEP_AWAKE = "com.mirrorpad.streamer.SET_KEEP_AWAKE"
         const val ACTION_SET_EXPAND_43 = "com.mirrorpad.streamer.SET_EXPAND_43"
         const val ACTION_SET_RESOLUTION = "com.mirrorpad.streamer.SET_RESOLUTION"
+        const val ACTION_SET_FPS = "com.mirrorpad.streamer.SET_FPS"
         const val ACTION_REFRESH_NETWORK = "com.mirrorpad.streamer.REFRESH_NETWORK"
 
         const val EXTRA_RESULT_CODE = "result_code"
@@ -87,8 +94,10 @@ class MirrorStreamService : Service() {
         const val EXTRA_RELAY_NOTIF_BANNER = "relay_notif_banner"
         const val EXTRA_CONTROL_ENABLED = "control_enabled"
         const val EXTRA_MULTI_TOUCH_ENABLED = "multi_touch_enabled"
+        const val EXTRA_KEEP_AWAKE = "keep_awake"
         const val EXTRA_EXPAND_43 = "expand_43"
         const val EXTRA_MAX_RES = "max_res"
+        const val EXTRA_FPS = "target_fps"
 
         private const val CHANNEL_ID = "mirrorpad_stream"
         private const val NOTIFICATION_ID = 1001
@@ -101,11 +110,13 @@ class MirrorStreamService : Service() {
             val acc = RemoteControlAccessibilityService.isServiceConnected()
             val notifReady = MirrorNotificationListenerService.isNotificationAccessEnabled(context)
             val can43 = DisplayAspectHelper.hasWriteSecureSettings(context)
+            val canRotate = DisplayAspectHelper.canWriteSystemSettings(context)
             _uiState.value = _uiState.value.copy(
                 endpoints = endpoints,
                 accessibilityConnected = acc,
                 notificationAccessReady = notifReady,
-                canExpand43 = can43
+                canExpand43 = can43,
+                canRotatePhone = canRotate
             )
         }
     }
@@ -120,6 +131,7 @@ class MirrorStreamService : Service() {
     private var webServer: SafariWebServer? = null
     private var discovery: DiscoveryBroadcaster? = null
     private var displayManager: DisplayManager? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
 
     private var desiredAudio = true
     private var includeNotificationAudio = true
@@ -127,8 +139,10 @@ class MirrorStreamService : Service() {
     private var relayNotificationBanner = true
     private var desiredControl = true
     private var desiredMultiTouch = true
+    private var desiredKeepAwake = false
     private var desiredExpand43 = false
     private var maxLongEdge = 1280
+    private var targetFps = 60
     private var currentEncWidth = 0
     private var currentEncHeight = 0
     private var currentRotation = 0
@@ -178,8 +192,10 @@ class MirrorStreamService : Service() {
                 relayNotificationBanner = intent.getBooleanExtra(EXTRA_RELAY_NOTIF_BANNER, true)
                 desiredControl = intent.getBooleanExtra(EXTRA_CONTROL_ENABLED, true)
                 desiredMultiTouch = intent.getBooleanExtra(EXTRA_MULTI_TOUCH_ENABLED, true)
+                desiredKeepAwake = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, false)
                 desiredExpand43 = intent.getBooleanExtra(EXTRA_EXPAND_43, false)
                 maxLongEdge = intent.getIntExtra(EXTRA_MAX_RES, 1280)
+                targetFps = intent.getIntExtra(EXTRA_FPS, 60)
 
                 RemoteControlAccessibilityService.isControlAllowed = desiredControl
                 RemoteControlAccessibilityService.isMultiTouchAllowed = desiredMultiTouch
@@ -236,6 +252,11 @@ class MirrorStreamService : Service() {
                 updateState { copy(multiTouchEnabled = desiredMultiTouch) }
             }
 
+            ACTION_SET_KEEP_AWAKE -> {
+                val enabled = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, false)
+                setKeepAwakeEnabled(enabled)
+            }
+
             ACTION_SET_EXPAND_43 -> {
                 val enabled = intent.getBooleanExtra(EXTRA_EXPAND_43, false)
                 setExpand43Enabled(enabled)
@@ -244,6 +265,14 @@ class MirrorStreamService : Service() {
             ACTION_SET_RESOLUTION -> {
                 maxLongEdge = intent.getIntExtra(EXTRA_MAX_RES, 1280)
                 updateState { copy(maxResolution = maxLongEdge) }
+                if (_uiState.value.isStreaming) {
+                    reconfigureVideoPipeline(force = true)
+                }
+            }
+
+            ACTION_SET_FPS -> {
+                targetFps = intent.getIntExtra(EXTRA_FPS, 60)
+                updateState { copy(targetFps = targetFps) }
                 if (_uiState.value.isStreaming) {
                     reconfigureVideoPipeline(force = true)
                 }
@@ -291,6 +320,10 @@ class MirrorStreamService : Service() {
             desiredExpand43 = DisplayAspectHelper.set43DisplaySize(this, true)
         }
 
+        if (desiredKeepAwake) {
+            applyKeepAwake(true)
+        }
+
         val tcp = MirrorTcpServer(
             port = MirrorProtocol.TCP_PORT,
             onClientConnected = { session ->
@@ -317,6 +350,9 @@ class MirrorStreamService : Service() {
             },
             onSetExpand43 = { enabled ->
                 mainHandler.post { setExpand43Enabled(enabled) }
+            },
+            onSetKeepAwake = { enabled ->
+                mainHandler.post { setKeepAwakeEnabled(enabled) }
             }
         )
         tcp.start()
@@ -324,14 +360,20 @@ class MirrorStreamService : Service() {
 
         val web = SafariWebServer(
             port = MirrorProtocol.WEB_PORT,
-            onTouch = { action, x, y ->
-                RemoteControlAccessibilityService.instance?.handleTouch(0, action, x, y)
+            onTouch = { pointerId, action, x, y ->
+                RemoteControlAccessibilityService.instance?.handleTouch(pointerId, action, x, y)
             },
             onNav = { action ->
                 RemoteControlAccessibilityService.instance?.performNavAction(action)
             },
             onSetAudio = { enabled ->
                 mainHandler.post { setAudioEnabled(enabled) }
+            },
+            onSetKeepAwake = { enabled ->
+                mainHandler.post { setKeepAwakeEnabled(enabled) }
+            },
+            onSetExpand43 = { enabled ->
+                mainHandler.post { setExpand43Enabled(enabled) }
             },
             onClientCountChanged = { count ->
                 updateState { copy(webClientCount = count) }
@@ -384,6 +426,7 @@ class MirrorStreamService : Service() {
                 System.nanoTime() / 1000L,
                 payload
             )
+            webServer?.broadcastNotification(appName, title, text)
         }
 
         val broadcaster = DiscoveryBroadcaster(this) {
@@ -406,17 +449,55 @@ class MirrorStreamService : Service() {
                 notificationAccessReady = MirrorNotificationListenerService.isNotificationAccessEnabled(this@MirrorStreamService),
                 controlEnabled = desiredControl,
                 multiTouchEnabled = desiredMultiTouch,
+                keepAwakeEnabled = desiredKeepAwake,
                 accessibilityConnected = RemoteControlAccessibilityService.isServiceConnected(),
                 expand43Enabled = desiredExpand43,
                 canExpand43 = DisplayAspectHelper.hasWriteSecureSettings(this@MirrorStreamService),
+                canRotatePhone = DisplayAspectHelper.canWriteSystemSettings(this@MirrorStreamService),
                 endpoints = NetworkInfoHelper.getLocalEndpoints(),
                 videoWidth = w,
                 videoHeight = h,
                 maxResolution = maxLongEdge,
+                targetFps = targetFps,
                 statusMessage = "Streaming ready on port ${MirrorProtocol.TCP_PORT}"
             )
         }
         updateNotificationText()
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun applyKeepAwake(enabled: Boolean) {
+        RemoteControlAccessibilityService.instance?.setKeepAwakeOverlay(enabled)
+        if (enabled) {
+            try {
+                if (screenWakeLock == null) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    @Suppress("DEPRECATION")
+                    screenWakeLock = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                        "MirrorPad:KeepScreenAwake"
+                    ).apply { setReferenceCounted(false) }
+                }
+                if (screenWakeLock?.isHeld == false) {
+                    screenWakeLock?.acquire()
+                }
+            } catch (_: Throwable) {
+            }
+        } else {
+            try {
+                if (screenWakeLock?.isHeld == true) {
+                    screenWakeLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun setKeepAwakeEnabled(enabled: Boolean) {
+        desiredKeepAwake = enabled
+        applyKeepAwake(enabled)
+        updateState { copy(keepAwakeEnabled = enabled) }
+        broadcastServerStatus()
     }
 
     private fun setExpand43Enabled(enabled: Boolean) {
@@ -447,8 +528,8 @@ class MirrorStreamService : Service() {
             width = w,
             height = h,
             rotation = rot,
-            bitrateBps = if (maxLongEdge >= 1600) 7_000_000 else 5_000_000,
-            fps = 60,
+            bitrateBps = if (maxLongEdge >= 1600) 8_000_000 else if (maxLongEdge >= 1280) 6_000_000 else 4_000_000,
+            fps = targetFps,
             onConfig = { sps, pps ->
                 val payload = MirrorProtocol.buildVideoConfigPayload(w, h, rot, sps, pps)
                 tcpServer?.broadcast(
@@ -478,11 +559,15 @@ class MirrorStreamService : Service() {
 
     private fun createJpegCapturer(w: Int, h: Int): Surface {
         jpegCapturer?.stop()
+        // Cap JPEG web dimensions to keep Safari smooth & responsive
+        val scale = if (maxOf(w, h) > 960) 960f / maxOf(w, h).toFloat() else 1f
+        val jw = roundTo16((w * scale).toInt())
+        val jh = roundTo16((h * scale).toInt())
         val cap = JpegScreenCapturer(
-            width = w,
-            height = h,
-            quality = 68,
-            targetFps = 24,
+            width = jw,
+            height = jh,
+            quality = 62,
+            targetFps = 28,
             onJpegFrame = { jpeg ->
                 webServer?.broadcastJpeg(jpeg)
             }
@@ -665,20 +750,25 @@ class MirrorStreamService : Service() {
 
     private fun buildStatusPacket(): MirrorProtocol.Packet {
         val acc = RemoteControlAccessibilityService.isServiceConnected()
+        val can43 = DisplayAspectHelper.hasWriteSecureSettings(this)
+        val canRotate = DisplayAspectHelper.canWriteSystemSettings(this)
         var flags = 0
         if (desiredAudio) flags = flags or 0x01
         if (desiredControl) flags = flags or 0x02
         if (acc) flags = flags or 0x04
         if (desiredExpand43) flags = flags or 0x08
         if (relayNotificationBanner) flags = flags or 0x10
+        if (desiredKeepAwake) flags = flags or 0x20
 
         val json = JSONObject().apply {
             put("audio", desiredAudio)
             put("control", desiredControl)
             put("accessibility", acc)
             put("expand43", desiredExpand43)
-            put("canExpand43", DisplayAspectHelper.hasWriteSecureSettings(this@MirrorStreamService))
+            put("canExpand43", can43)
+            put("canRotate", canRotate)
             put("notifyBanner", relayNotificationBanner)
+            put("keepAwake", desiredKeepAwake)
             put("width", currentEncWidth)
             put("height", currentEncHeight)
         }.toString().toByteArray(Charsets.UTF_8)
@@ -694,7 +784,15 @@ class MirrorStreamService : Service() {
     private fun broadcastServerStatus() {
         val pkt = buildStatusPacket()
         tcpServer?.broadcast(pkt.type, pkt.flags, pkt.timestampUs, pkt.payload)
-        webServer?.broadcastStatus(desiredAudio, desiredControl, currentEncWidth, currentEncHeight)
+        webServer?.broadcastStatus(
+            audioEnabled = desiredAudio,
+            controlEnabled = desiredControl,
+            keepAwake = desiredKeepAwake,
+            expand43 = desiredExpand43,
+            canExpand43 = DisplayAspectHelper.hasWriteSecureSettings(this),
+            width = currentEncWidth,
+            height = currentEncHeight
+        )
     }
 
     private fun stopStreamingAndSelf() {
@@ -706,6 +804,8 @@ class MirrorStreamService : Service() {
     private fun stopStreamingInternal() {
         MirrorNotificationListenerService.isStreamingActive = false
         MirrorNotificationListenerService.onBannerEvent = null
+        applyKeepAwake(false)
+        desiredKeepAwake = false
         DisplayAspectHelper.restoreIfNeeded(this)
         desiredExpand43 = false
 
@@ -737,6 +837,7 @@ class MirrorStreamService : Service() {
             copy(
                 isStreaming = false,
                 expand43Enabled = false,
+                keepAwakeEnabled = false,
                 nativeClientCount = 0,
                 webClientCount = 0,
                 statusMessage = "Streaming stopped"

@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 
@@ -15,6 +17,27 @@ object DisplayAspectHelper {
 
     private const val PREFS_NAME = "mirrorpad_display_prefs"
     private const val KEY_WAS_RESIZED = "was_resized"
+
+    fun canWriteSystemSettings(context: Context): Boolean {
+        return Settings.System.canWrite(context)
+    }
+
+    fun togglePhoneRotation(context: Context): Boolean {
+        if (!Settings.System.canWrite(context)) return false
+        return try {
+            Settings.System.putInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+            val current = Settings.System.getInt(context.contentResolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
+            val next = if (current == Surface.ROTATION_0 || current == Surface.ROTATION_180) {
+                Surface.ROTATION_90
+            } else {
+                Surface.ROTATION_0
+            }
+            Settings.System.putInt(context.contentResolver, Settings.System.USER_ROTATION, next)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun hasWriteSecureSettings(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(

@@ -31,6 +31,7 @@ object MirrorProtocol {
     const val TYPE_KEY_TEXT: Byte = 0x13
     const val TYPE_PONG: Byte = 0x14
     const val TYPE_SET_EXPAND_43: Byte = 0x15
+    const val TYPE_SET_KEEP_AWAKE: Byte = 0x16
 
     // Video Flags
     const val FLAG_KEYFRAME: Byte = 0x01
@@ -49,6 +50,7 @@ object MirrorProtocol {
     const val NAV_VOL_UP = 4
     const val NAV_VOL_DOWN = 5
     const val NAV_POWER_MENU = 6
+    const val NAV_ROTATE = 7
 
     data class Packet(
         val type: Byte,
